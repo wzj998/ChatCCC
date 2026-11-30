@@ -5,6 +5,7 @@ import { client, methods, ndJsonStream, PROTOCOL_VERSION, type SessionUpdate } f
 
 import { ANTIGRAVITY_SESSION_PREFIX, USER_DATA_DIR } from "../config.ts";
 import { parseUserCommand, type ToolAdapter, type ToolPromptOptions, type UnifiedBlock } from "./adapter-interface.ts";
+import { startAntigravitySteering } from "./antigravity-steering.ts";
 import { AsyncQueue } from "./codex-app-server.ts";
 import { createCursorSessionMetaStore, type CursorSessionMetaStore } from "./cursor-session-meta-store.ts";
 import { cliProcessOptions, ensureCliSessionReleased, ownCliProcess } from "./managed-cli-process.ts";
@@ -52,14 +53,11 @@ export function createAntigravityAdapter({
     onUpdate?: (sessionId: string, update: SessionUpdate) => void,
     sessionId?: string,
     options?: ToolPromptOptions,
+    readOnly = false,
   ) {
     signal?.throwIfAborted();
     if (!enabled) throw new Error("请在 ChatCCC 配置中启用 antigravity.enabled。");
-    if (!process.env.GEMINI_API_KEY?.trim()) {
-      throw new Error("请在启动 ChatCCC 的环境中设置 GEMINI_API_KEY。");
-    }
-
-    const proc = spawn(path, ["acp", "--sandbox"], {
+    const proc = spawn(path, readOnly ? ["acp", "--sandbox"] : ["acp", "--dangerously-skip-permissions"], {
       ...cliProcessOptions(),
       cwd,
       shell: false,
@@ -69,9 +67,16 @@ export function createAntigravityAdapter({
     const ownership = ownCliProcess(sessionId ?? `agy-create:${proc.pid}`, proc.pid);
     const processInfo = proc.pid ? { pid: proc.pid } : undefined;
 
-    // 聊天平台未实现 ACP 审批交互。保留 CLI 权限检查，取消需要用户确认的操作。
+    // Ordinary sessions run with explicitly requested unrestricted approval. Read-only modes still cancel.
     const connection = client({ name: "ChatCCC" })
-      .onRequest(acpClient.session.requestPermission, () => ({ outcome: { outcome: "cancelled" } }))
+      .onRequest(acpClient.session.requestPermission, ({ params }) => {
+        const allowed = readOnly ? undefined :
+          params.options.find(option => option.kind === "allow_always") ??
+          params.options.find(option => option.kind === "allow_once");
+        return { outcome: allowed
+          ? { outcome: "selected" as const, optionId: allowed.optionId }
+          : { outcome: "cancelled" as const } };
+      })
       .onNotification(acpClient.session.update, ({ params }) => onUpdate?.(params.sessionId, params.update))
       .connect(ndJsonStream(
         Writable.toWeb(proc.stdin),
@@ -101,7 +106,11 @@ export function createAntigravityAdapter({
         if (result.protocolVersion !== PROTOCOL_VERSION || !result.agentCapabilities?.sessionCapabilities?.resume) {
           throw new Error("当前 agy 版本不支持 ACP 会话恢复，请更新 Antigravity CLI。");
         }
-        await connection.agent.request(agent.authenticate, { methodId: "gemini-api-key" });
+        const methodId = process.env.GEMINI_API_KEY?.trim() ? "gemini-api-key" : "oauth-personal";
+        if (!result.authMethods?.some(method => method.id === methodId)) {
+          throw new Error("Antigravity CLI does not advertise auth method: " + methodId);
+        }
+        await connection.agent.request(agent.authenticate, { methodId });
       },
       async dispose() {
         signal?.removeEventListener("abort", abort);
@@ -131,19 +140,20 @@ export function createAntigravityAdapter({
     async *prompt(sessionId, userText, cwd, signal, options) {
       await ensureCliSessionReleased(sessionId);
       if (running.has(sessionId)) throw new Error("Antigravity 会话仍在执行。");
+      const mode = parseUserCommand(userText).mode ?? (/^\/(plan|ask)(?:\s|$)/.exec(userText.trimStart())?.[1] as "plan" | "ask" | undefined) ?? null;
       const updates = new AsyncQueue<UnifiedBlock>();
       let prompting = false;
+      let steering: ReturnType<typeof startAntigravitySteering> | undefined;
       const connection = connect(cwd, signal, (id, update) => {
         if (!prompting || id !== sessionId) return;
         const block = toBlock(update);
         if (block) updates.push(block);
-      }, sessionId, options);
+      }, sessionId, options, mode !== null);
       running.set(sessionId, connection.stop);
 
       try {
         await connection.initialize();
         const resumed = await connection.peer.request(agent.session.resume, { sessionId, cwd, mcpServers: [] });
-        const { mode } = parseUserCommand(userText);
         const modeId = mode ? "plan" : "default";
         const availableMode = resumed.modes?.availableModes.some((entry) => entry.id === modeId);
         if (mode && !availableMode) throw new Error("Antigravity 当前会话未提供 plan 模式。");
@@ -152,17 +162,41 @@ export function createAntigravityAdapter({
         }
         prompting = true;
 
+        // The original prompt remains authoritative; steering uses this same peer/session.
+        let originalFinished = false;
         const completion = connection.peer.request(agent.session.prompt, {
           sessionId,
           prompt: [{ type: "text", text: userText }],
         }).then(
           (result) => ({ result }),
           (error: unknown) => ({ error }),
-        ).finally(() => updates.end());
+        ).finally(() => {
+          originalFinished = true;
+          if (steering) steering.finish();
+          else updates.end();
+        });
+        if (options?.drainInput && !mode && !originalFinished) {
+          steering = startAntigravitySteering({
+            drain: options.drainInput,
+            send: async (text, cancellation) => {
+              // ACP may settle a steering request only when the long-running turn ends.
+              // Do not expire a valid injected message on an arbitrary short timeout.
+              const cancellationSignal = signal ? AbortSignal.any([signal, cancellation]) : cancellation;
+              const result = await connection.peer.request(agent.session.prompt,
+                { sessionId, prompt: [{ type: "text", text }] },
+                { cancellationSignal, stopWaitingOnCancel: true });
+              if (result.stopReason !== "end_turn") throw new Error("Antigravity rejected steering");
+            },
+            accepted: text => updates.push({ type: "input_injected", text }),
+            rejected: () => options.onInjectionRejected?.(),
+            ended: () => updates.end(),
+          });
+        }
 
         for await (const block of updates) {
           signal?.throwIfAborted();
           yield { type: "assistant", blocks: [block] };
+          if (block.type === "input_injected") steering?.acknowledged();
         }
         const outcome = await completion;
         if ("error" in outcome) throw outcome.error;
@@ -170,6 +204,7 @@ export function createAntigravityAdapter({
           throw new Error(`Antigravity 提前结束会话（${outcome.result.stopReason}）。`);
         }
       } finally {
+        steering?.stop();
         try {
           await connection.dispose();
         } finally {

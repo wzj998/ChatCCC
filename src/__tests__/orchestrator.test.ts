@@ -9,6 +9,11 @@ import type { SessionInfo, ToolAdapter } from "../adapters/adapter-interface.ts"
 const mockStreamStates = new Map<string, { status: "running" | "done" | "stopped"; finalReply: string }>();
 const mockGetCodexUsageSummary = vi.hoisted(() => vi.fn());
 const mockGetCursorUsageSummary = vi.hoisted(() => vi.fn());
+const mockGetAntigravityUsageSummary = vi.hoisted(() => vi.fn());
+vi.mock("../antigravity-usage.ts", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../antigravity-usage.ts")>(),
+  getAntigravityUsageSummary: mockGetAntigravityUsageSummary,
+}));
 const mockGetChatGptSubscriptionStatus = vi.hoisted(() => vi.fn());
 const mockReloadRuntimeConfig = vi.hoisted(() => vi.fn());
 
@@ -1056,6 +1061,17 @@ describe("handleCommand WeChat processing ack", () => {
     );
 
     expect(getEffectiveEffortForTool("ccc", "sid-ccc-effort")).toBe("max");
+  });
+
+  it.each(["group", "explicit"])("routes Antigravity usage without Codex fallback or group creation (%s)", async kind => {
+    const platform = mockPlatform("feishu");
+    mockGetAntigravityUsageSummary.mockResolvedValue({ groups: [{ name: "Gemini Models", buckets: [{ name: "weekly", window: "weekly", remainingFraction: 0.98 }] }], queriedAt: Date.now() });
+    if (kind === "group") await recordSessionRegistry({ chatId: "agy-chat", sessionId: "agy-id", tool: "antigravity", chatName: "agy", running: false });
+    await handleCommand(platform, kind === "group" ? "/usage" : "/usage antigravity", "agy-chat", "ou-user", Date.now(), kind === "group" ? "group" : "p2p");
+    expect(mockGetAntigravityUsageSummary).toHaveBeenCalled();
+    expect(platform.sendCard).toHaveBeenCalledWith("agy-chat", "Antigravity Usage", expect.stringContaining("98%"), "blue");
+    expect(mockGetCodexUsageSummary).not.toHaveBeenCalled();
+    expect(platform.createGroup).not.toHaveBeenCalled();
   });
 
   it("handles /usage without creating a new Feishu group", async () => {

@@ -777,12 +777,13 @@ export function getAdapterForTool(tool: string, sessionId?: string): ToolAdapter
     effectiveEffort || "",
     effectiveFastMode,
   );
-  if (tool === "antigravity") return createAntigravityAdapter(config.antigravity);
   const cached = adapterCache.get(cacheKey);
   if (cached) return cached;
 
   let adapter: ToolAdapter;
-  if (tool === "cursor") {
+  if (tool === "antigravity") {
+    adapter = createAntigravityAdapter(config.antigravity);
+  } else if (tool === "cursor") {
     adapter = createCursorAdapter({ model: effectiveModel || undefined });
   } else if (tool === "codex") {
     adapter = createCodexAdapter({
@@ -1104,7 +1105,7 @@ async function rotateFeishuCardForAppliedInjection(
   state: AccumulatorState,
   nextHeaderTitle: string,
 ): Promise<void> {
-  if (tool !== "codex" && tool !== "ccc") return;
+  if (tool !== "codex" && tool !== "ccc" && tool !== "antigravity") return;
   const chatId = pickDisplayChat(sessionId);
   if (!chatId) return;
   const platform = platformForChat(chatId);
@@ -1423,7 +1424,7 @@ export async function switchChatBinding(args: SwitchChatBindingArgs): Promise<Sw
  * cursor-agent 决定，初次创建时尚未学习到，故显示占位）。
  */
 function formatToolConfigForLog(tool: string, sessionModel?: string, sessionId?: string): string {
-  if (tool === "antigravity") return "auth=Gemini API Key, protocol=ACP";
+  if (tool === "antigravity") return process.env.GEMINI_API_KEY?.trim() ? "auth=Gemini API Key, protocol=ACP" : "auth=Google OAuth, protocol=ACP";
   if (tool === "cursor") {
     return `model=${sessionModel ?? "(由 cursor-agent 决定，init 事件后学习)"}`;
   }
@@ -1931,9 +1932,9 @@ export async function runAgentSession(
         const prompt = activePrompts.get(sessionId);
         if (prompt) prompt.closeSession = closeSession;
       },
-      // ccc 内核与 codex app-server 支持协作式让位：同步从注入队列取队首文本，
-      // 供适配器在每个 model step 边界吸收。其他 adapter 忽略该字段。
-      drainInput: tool === "ccc" || tool === "codex" ? () => {
+      // ccc、codex、Antigravity 支持协作式注入：同步从注入队列取队首文本，
+      // 供适配器在每个 model step 边界吸收。Antigravity 在运行期使用同连接 ACP steering；其他 adapter 忽略该字段。
+      drainInput: tool === "ccc" || tool === "codex" || tool === "antigravity" ? () => {
         const injected = shiftInjection(sessionId);
         if (!injected) return undefined;
         injectionState.lastShifted = injected;
@@ -1942,7 +1943,7 @@ export async function runAgentSession(
         return `[User message]\n${injected.text}\n[/User message]`;
       } : undefined,
       // 注入未被当前 turn 吸收（如 turn 恰好已结束）时，退回队列头部，避免丢消息。
-      onInjectionRejected: tool === "ccc" || tool === "codex" ? () => {
+      onInjectionRejected: tool === "ccc" || tool === "codex" || tool === "antigravity" ? () => {
         if (injectionState.lastShifted) {
           unshiftInjection(sessionId, injectionState.lastShifted);
           injectionState.lastShifted = null;

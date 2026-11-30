@@ -461,7 +461,7 @@ describe("runAgentSession applied injection card boundary", () => {
     resetBindingState();
   });
 
-  it.each(["codex", "ccc"])(
+  it.each(["codex", "ccc", "antigravity"])(
     "acknowledges every applied %s injection and starts a fresh Feishu progress card",
     async (tool) => {
       const sessionId = `sid-injection-${tool}`;
