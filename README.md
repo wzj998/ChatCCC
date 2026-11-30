@@ -286,7 +286,10 @@ DSH 引擎安装在 `~/.chatccc/engines/dsh/`，不加入 ChatCCC 的 `dependenc
 
 安装 [Antigravity CLI](https://antigravity.google/download)，并用 `agy acp --help` 验证 ACP 可用。在 ChatCCC 的 `config.json` 中设置 `"antigravity": { "enabled": true, "path": "agy" }`。如果 `agy` 不在 PATH 中，`path` 可以填写可执行文件的绝对路径。
 
-在启动 ChatCCC 的环境中设置 `GEMINI_API_KEY`，然后在飞书或微信发送 `/new antigravity`。ChatCCC 通过 `agy acp` 使用 [Gemini API Key 认证](https://antigravity.google/docs/ide/extensions/acp/#authentication)。API 用量和地区资格由 Gemini API 处理。此接入启用 CLI 沙箱，遇到需要在 ACP 客户端确认的权限请求时会取消该操作。
+在启动 ChatCCC 的环境中设置 `GEMINI_API_KEY`，然后在飞书或微信发送 `/new antigravity`。ChatCCC 通过 `agy acp` 使用 [Gemini API Key 认证](https://antigravity.google/docs/ide/extensions/acp/#authentication)。API 用量和地区资格由 Gemini API 处理。普通会话使用 --dangerously-skip-permissions，不主动启用 CLI 沙箱，ACP 权限请求优先选择 allow_always，再选择 allow_once；没有允许选项时仍取消。此模式允许模型直接修改文件和执行命令，仅用于可信环境。/plan、/ask 保留沙箱并拒绝权限请求。不设置 GEMINI_API_KEY 时使用已登录 Google 个人账号（oauth-personal）；首次运行 agy acp --login 完成授权。系统及组织策略仍可限制操作。
+
+Antigravity 支持运行期消息注入：新消息复用当前 ACP 连接和 session/prompt，CLI 确认后显示注入回执。只允许一个待确认消息；注入失败则退回队列，原任务继续，回合结束后再消费。/plan、/ask 不向当前任务注入，仍按只读新回合处理。
+
 
 #### Cursor Agent CLI
 
@@ -462,6 +465,9 @@ ChatCCC 通过 Codex 的 **app-server 模式**（一个常驻进程 + WebSocket 
 | `/sessions` | 查看所有会话状态 |
 | `/session <数字>` | 将当前群聊切换到 `/sessions` 列表中的指定会话；飞书私聊不支持切换 |
 | `/usage` | 查看当前会话对应 Agent 的用量；Codex 使用本机 Codex 登录凭据中的账户 ID 查询额度，只显示接口实际返回的 5h/7天窗口，主动重置次数查询失败时会明确展示上次成功快照及其查询时间（缓存结果不提供重置按钮）；Cursor 显示当前周期用量，CCC Agent 和 DSH 仅在官方 DeepSeek 端点时显示账户余额（其他兼容端点自动跳过） |
+
+Antigravity 会话内发送 `/usage`（其他会话也可用 `/usage antigravity`）调用 agy 的原生 JSON 用量命令，显示登录账号的模型组剩余额度和有效重置时间。不会调用模型，不会把会话 token 消耗冒充订阅额度。CLI 需支持 -p /usage --output-format json；旧版本或认证失败会明确报错。
+
 | `/git <子命令>` | 在当前会话工作目录执行 `git ...` 并回传输出 |
 | `/abd<内容>` | 去掉 `/abd` 前缀后把内容发给 Agent，并在消息末尾追加第一性原理需求澄清提示 |
 | `/plan <内容>` | 只读计划模式：仅允许读文件和 stop-stuck-loop 请求，不执行任何写操作 |

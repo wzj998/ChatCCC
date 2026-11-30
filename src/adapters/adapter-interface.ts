@@ -90,7 +90,7 @@ export interface UnifiedTextResetBlock {
   type: "text_reset";
 }
 
-/** A user message was injected into the running turn at a step/item boundary (ccc/codex). */
+/** A user message was injected into the running turn at a step/item boundary (ccc/codex/antigravity). */
 export interface UnifiedInputInjectedBlock {
   type: "input_injected";
   text: string;
@@ -170,7 +170,7 @@ export interface ToolPromptOptions {
    *  subprocess. Used by stop-stuck-loop to kill the CLI process immediately. */
   onSessionCreated?: (closeSession: () => void) => void;
   /**
-   * Collaborative-yield input source (ccc/DeepCCC 与 codex app-server). Synchronously
+   * Collaborative-yield input source (ccc/DeepCCC、codex app-server 和 Antigravity ACP). Synchronously
    * returns the next pending user message to inject at a model step boundary, or
    * undefined when none is available. Non-streaming providers ignore it.
    */

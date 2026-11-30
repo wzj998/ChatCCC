@@ -14,6 +14,7 @@ import { config as deepCccConfig } from "../deepccc-agent/src/config.ts";
 import { withGitCoAuthor } from "../deepccc-agent/src/file-tools.ts";
 import { createCodexAdapter, parseCodexGoalCommand } from "./adapters/codex-adapter.ts";
 import { createManagedGoalRunner, isManagedGoalTool } from "./managed-goal.ts";
+import { getAntigravityUsageSummary, formatAntigravityUsage } from "./antigravity-usage.ts";
 import { readStreamState } from "./stream-state.ts";
 
 import { AGENT_TOOLS, isAgentTool } from "./agent-tool.ts";
@@ -477,13 +478,14 @@ async function sendFastModeStatus(
   await platform.sendRawCard(chatId, buildFastModeCard(enabled));
 }
 
-type UsageTool = "codex" | "cursor" | "ccc" | "dsh";
+type UsageTool = "codex" | "cursor" | "ccc" | "dsh" | "antigravity";
 
 async function resolveUsageTarget(chatId: string): Promise<{ tool: UsageTool; sessionId?: string }> {
   try {
     const registry = await loadSessionRegistryForBinding();
     const record = registry[chatId];
     const tool = record?.tool;
+    if (tool === "antigravity") return { tool: "antigravity", sessionId: record?.sessionId };
     if (tool === "cursor") return { tool: "cursor", sessionId: record?.sessionId };
     if (tool === "ccc") return { tool: "ccc", sessionId: record?.sessionId };
     if (tool === "dsh") return { tool: "dsh", sessionId: record?.sessionId };
@@ -556,6 +558,13 @@ async function sendUsageSummary(
   avatarStatus: "busy" | "idle" = "idle",
   sessionId?: string,
 ): Promise<void> {
+  if (tool === "antigravity") {
+    const usage = await getAntigravityUsageSummary(config.antigravity?.path || "agy");
+    const content = formatAntigravityUsage(usage);
+    if (platform.kind === "wechat") await platform.sendText(chatId, content);
+    else await platform.sendCard(chatId, "Antigravity Usage", content, "blue");
+    return;
+  }
   if (tool === "ccc" || tool === "dsh") {
     const isDsh = tool === "dsh";
     const baseURL = isDsh ? config.dsh.baseUrl : config.ccc.DEEPSEEK_BASE_URL;
@@ -612,7 +621,7 @@ async function sendUsageSummary(
 }
 
 async function sendUsageError(platform: PlatformAdapter, chatId: string, tool: UsageTool, err: unknown): Promise<void> {
-  const toolLabel = tool === "cursor" ? "Cursor" : tool === "ccc" ? "CCC" : tool === "dsh" ? "DeepSeek Harness" : "Codex";
+  const toolLabel = tool === "antigravity" ? "Antigravity" : tool === "cursor" ? "Cursor" : tool === "ccc" ? "CCC" : tool === "dsh" ? "DeepSeek Harness" : "Codex";
   const message = `${toolLabel} 用量获取失败：${(err as Error).message}`;
   if (platform.kind === "wechat") {
     await platform.sendText(chatId, message).catch(() => {});
@@ -1433,8 +1442,8 @@ async function handleCommandInternal(
     return;
   }
 
-  if (isCommandText && textLower === "/usage") {
-    const usageTarget = await resolveUsageTarget(chatId);
+  if (isCommandText && (textLower === "/usage" || textLower === "/usage antigravity")) {
+    const usageTarget = textLower === "/usage antigravity" ? { tool: "antigravity" as const, sessionId: undefined } : await resolveUsageTarget(chatId);
     const usageTool = usageTarget.tool;
     const avatarStatus = usageTarget.sessionId && isSessionRunning(usageTarget.sessionId) ? "busy" : "idle";
     logTrace(tid, "BRANCH", { cmd: "/usage", tool: usageTool });
@@ -2818,10 +2827,10 @@ async function handleCommandInternal(
 
     // 并发检查：同一 session 只能有一个活跃 prompt，多余消息进入队列
     if (isSessionRunning(sessionId)) {
-      // ccc 内核与 codex app-server 支持协作式让位：运行期新消息进入注入队列，
+      // ccc、codex、Antigravity 支持协作式注入：运行期新消息进入注入队列，
       // 由 drainInput 在每个 model step 边界逐条吸收进当前 turn（不新开 turn）。
       // 其他 agent 保持整轮队列。
-      if (descriptionTool === "ccc" || descriptionTool === "codex") {
+      if (descriptionTool === "ccc" || descriptionTool === "codex" || descriptionTool === "antigravity") {
         const injected = pushInjection(sessionId, {
           text: promptText, chatId, openId, msgTimestamp, chatType, traceId: tid,
         });
