@@ -14,9 +14,11 @@ interface BadgeDef {
   name: string;
   source: string;
   rounded?: boolean;
+  whitePlate?: boolean;
 }
 
 const BADGES: BadgeDef[] = [
+  { name: "antigravity", source: "gemini_official.png", whitePlate: true },
   {
     name: "claude",
     source: "claude_code_app_icon.png",
@@ -46,6 +48,14 @@ async function main(): Promise<void> {
     : BADGES;
 
   for (const def of badges) {
+    if (def.whitePlate) {
+      const icon = await sharp(resolve(SOURCE_DIR, def.source)).trim().resize(84, 84).png().toBuffer();
+      const plate = Buffer.from('<svg width="128" height="128" xmlns="http://www.w3.org/2000/svg"><rect x="8" y="8" width="112" height="112" rx="26" fill="white" stroke="#e5e7eb" stroke-width="1.5"/></svg>');
+      const outPath = resolve(OUT_DIR, `badge_${def.name}.png`);
+      await sharp(plate).composite([{ input: icon, left: 22, top: 22 }]).png().toFile(outPath);
+      console.log(`Wrote ${outPath}`);
+      continue;
+    }
     let iconPipeline = sharp(resolve(SOURCE_DIR, def.source))
       .ensureAlpha()
       .trim({ background: { r: 0, g: 0, b: 0, alpha: 0 }, threshold: 5 })

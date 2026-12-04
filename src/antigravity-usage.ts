@@ -68,3 +68,43 @@ export function formatAntigravityUsage(summary: AntigravityUsageSummary): string
     "同组模型共享额度；本项不是当前会话 token 消耗。不会发起模型生成。");
   return lines.join("\n");
 }
+
+/** Only use explicitly identified provider groups/windows; missing is not zero. */
+export function antigravityAvatarMeters(summary: AntigravityUsageSummary, model: string): { battery: number | null; ring: number | null } {
+  const unknown = { battery: null, ring: null };
+  const family = /^gemini-/i.test(model) ? "gemini" : /^(claude|gpt)-/i.test(model) ? "partner" : null;
+  if (!family) return unknown;
+  const groups = summary.groups.filter(group => family === "gemini"
+    ? /\bgemini\b/i.test(group.name) && !/\bclaude\b|\bgpt\b/i.test(group.name)
+    : /\bclaude\b|\bgpt\b/i.test(group.name) && !/\bgemini\b/i.test(group.name));
+  if (groups.length !== 1) return unknown;
+  const percent = (window: string) => {
+    const buckets = groups[0].buckets.filter(bucket => bucket.window === window);
+    const value = buckets[0]?.remainingFraction;
+    return buckets.length === 1 && typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1
+      ? Math.round(value * 100) : null;
+  };
+  return { battery: percent("weekly"), ring: percent("5h") };
+}
+
+/** Avatar refreshes share a short-lived native quota query, never a model turn. */
+export function createAntigravityUsageCache(
+  load: (path: string) => Promise<AntigravityUsageSummary> = getAntigravityUsageSummary,
+  now: () => number = Date.now,
+): (path: string) => Promise<AntigravityUsageSummary> {
+  const cache = new Map<string, { expires: number; data: AntigravityUsageSummary }>();
+  const pending = new Map<string, Promise<AntigravityUsageSummary>>();
+  return async path => {
+    const cached = cache.get(path);
+    if (cached && now() < cached.expires) return cached.data;
+    const running = pending.get(path);
+    if (running) return running;
+    const request = Promise.resolve().then(() => load(path)).then(data => {
+      cache.set(path, { data, expires: now() + 60_000 });
+      return data;
+    }).finally(() => pending.delete(path));
+    pending.set(path, request);
+    return request;
+  };
+}
+export const getCachedAntigravityUsageSummary = createAntigravityUsageCache();

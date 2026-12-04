@@ -447,7 +447,7 @@ function fastHelpAfterModel(tool: string): string {
     : "";
 }
 
-function setChatAvatarForSession(
+async function setChatAvatarForSession(
   platform: PlatformAdapter,
   chatId: string,
   tool: string,
@@ -455,6 +455,13 @@ function setChatAvatarForSession(
   sessionId?: string,
   usageHints?: ChatAvatarUsageHints,
 ): Promise<void> {
+  if (tool === "antigravity") {
+    let model = getEffectiveModelForTool(tool, sessionId);
+    if (sessionId) {
+      try { model = (await getAdapterForTool(tool, sessionId).getSessionInfo(sessionId))?.model || model; } catch {}
+    }
+    return platform.setChatAvatar(chatId, tool, status, { ...usageHints, antigravityModel: model });
+  }
   const fastMode = getEffectiveFastModeForTool(tool, sessionId);
   if (!usageHints && !fastMode) return platform.setChatAvatar(chatId, tool, status);
   return platform.setChatAvatar(chatId, tool, status, {
@@ -542,7 +549,7 @@ function formatDeepSeekBalance(balance: DeepSeekBalance): string {
 function refreshUsageAvatar(
   platform: PlatformAdapter,
   chatId: string,
-  tool: "codex" | "cursor",
+  tool: "codex" | "cursor" | "antigravity",
   status: "busy" | "idle",
   usageHints: ChatAvatarUsageHints,
   sessionId?: string,
@@ -564,6 +571,7 @@ async function sendUsageSummary(
     const content = formatAntigravityUsage(usage);
     if (platform.kind === "wechat") await platform.sendText(chatId, content);
     else await platform.sendCard(chatId, "Antigravity Usage", content, "blue");
+    if (sessionId) refreshUsageAvatar(platform, chatId, tool, avatarStatus, { antigravityUsage: usage }, sessionId);
     return;
   }
   if (tool === "ccc" || tool === "dsh") {
@@ -2980,6 +2988,7 @@ async function handleCommandInternal(
     else if (defaultTool === "codex") currentModel = config.codex.model;
     else if (defaultTool === "ccc") currentModel = config.ccc.model;
     else if (defaultTool === "dsh") currentModel = config.dsh.model;
+    else if (defaultTool === "antigravity") currentModel = config.antigravity?.model || "";
     else currentModel = CLAUDE_MODEL;
 
     if (platform.kind === "wechat") {

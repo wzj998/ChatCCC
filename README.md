@@ -518,3 +518,11 @@ ChatCCC 与独立 Deepccc 是两个 npm 包。联合发布须分别更新版本�
 ## 技术栈
 
 TypeScript（发布前编译为 JavaScript，tsx 仅用于开发）/ Node.js >= 20 / AI SDK / Anthropic Claude Agent SDK（按需下载）/ DeepSeek Harness SDK + JSON-RPC Runtime（按需下载，要求 Node.js >= 22.19.0）/ Cursor Agent CLI / Codex CLI / 飞书 WebSocket API / CardKit / 微信 iLink
+
+### Antigravity 模型显示与头像
+
+- 会话状态中的模型以 ACP 会话元数据为准，缺失时显示未知，不再误用 Claude 全局模型；思考等级优先读取 ACP 模型变体后缀。未绑定会话的 `/model` 显示 Antigravity 自己的配置。
+- Antigravity 使用 Gemini 官方彩色星芒角标，覆盖新会话、工作中、空闲三种状态；这是 Agent 标识，不代表每次请求都使用 Gemini（Antigravity 也可选择 Claude）。未知 Agent 仍使用无角标头像。
+- 图标来源与标识说明见 `images/avatars/brand-sources/GEMINI.md`。可用 `npx tsx scripts/generate-agent-badges.ts antigravity` 和 `npx tsx scripts/generate-avatar-combinations.ts antigravity` 重建。
+
+- Antigravity 头像的外圈表示 5 小时剩余额度，电池表示每周剩余额度；按会话模型选择 Gemini 或 Claude/GPT 额度组。原生额度查询在头像刷新间共享 60 秒缓存与在途请求，`/usage` 主动查询后立即复用结果刷新头像；缺失窗口不绘制、真实 0% 正常显示，查询失败保留角标，不伪造余额。头像沿用整数百分比显示。

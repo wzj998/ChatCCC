@@ -28,6 +28,7 @@ import {
   type CursorUsageReport,
   type CursorUsageSummary,
 } from "./cursor-usage.ts";
+import { antigravityAvatarMeters, getCachedAntigravityUsageSummary } from "./antigravity-usage.ts";
 import type { ChatAvatarUsageHints } from "./platform-adapter.ts";
 import { applyPrivacy } from "./privacy.ts";
 import {
@@ -334,6 +335,7 @@ const AVATAR_BADGES: Record<string, string> = {
   cursor: resolvePath(AVATAR_BADGE_DIR, "badge_cursor.png"),
   codex: resolvePath(AVATAR_BADGE_DIR, "badge_codex.png"),
   dsh: resolvePath(AVATAR_BADGE_DIR, "badge_dsh.png"),
+  antigravity: resolvePath(AVATAR_BADGE_DIR, "badge_antigravity.png"),
 };
 const AVATAR_SIZE = 256;
 const AVATAR_BADGE_SIZE = 92;
@@ -408,11 +410,11 @@ function avatarCacheKey(
     const ringKey = codexUsage.fiveHour ? `:5h-ring:${codexUsage.fiveHour.remainingPercent}` : "";
     return `${normalizedTool}:${normalizedStatus}:${CODEX_AVATAR_USAGE_STYLE_VERSION}:7d-battery:${codexUsage.weekly.remainingPercent}${ringKey}${fastKey}`;
   }
-  if (normalizedTool === "cursor") {
+  if (normalizedTool === "cursor" || normalizedTool === "antigravity") {
     if (cursorBatteryPercent === null && cursorRingPercent === null) return `${normalizedTool}:${normalizedStatus}:plain`;
     const batteryKey = cursorBatteryPercent !== null ? `:battery:${cursorBatteryPercent}` : "";
     const ringKey = cursorRingPercent !== null ? `:ring:${cursorRingPercent}` : "";
-    return `${normalizedTool}:${normalizedStatus}:${CURSOR_AVATAR_USAGE_STYLE_VERSION}${batteryKey}${ringKey}`;
+    return `${normalizedTool}:${normalizedStatus}:${normalizedTool === "antigravity" ? "quota-windows-v1" : CURSOR_AVATAR_USAGE_STYLE_VERSION}${batteryKey}${ringKey}`;
   }
   return `${normalizedTool}:${normalizedStatus}`;
 }
@@ -910,7 +912,7 @@ async function renderAvatar(
 
   const codexWeeklyUsage = normalizedTool === "codex" ? codexUsage?.weekly ?? null : null;
   const useDynamicCodexAvatar = normalizedTool === "codex" && codexUsage !== null && codexWeeklyUsage !== null;
-  const useDynamicCursorAvatar = normalizedTool === "cursor" && (cursorBatteryPercent !== null || cursorRingPercent !== null);
+  const useDynamicCursorAvatar = (normalizedTool === "cursor" || normalizedTool === "antigravity") && (cursorBatteryPercent !== null || cursorRingPercent !== null);
   const useDynamicBadgeAvatar = useDynamicCodexAvatar || useDynamicCursorAvatar || useFastCodexAvatar;
   const basePath = useDynamicBadgeAvatar
     ? AVATAR_SOURCES[normalizedStatus]
@@ -954,7 +956,7 @@ async function renderAvatar(
     contentType: "image/jpeg",
     filename: normalizedTool === "codex" && codexUsage?.weekly
       ? `avatar_${normalizedTool}_${normalizedStatus}${useFastCodexAvatar ? "_fast" : ""}_7d_${codexUsage.weekly.remainingPercent}${codexUsage.fiveHour ? `_5h_${codexUsage.fiveHour.remainingPercent}` : ""}.jpg`
-      : normalizedTool === "cursor" && (cursorBatteryPercent !== null || cursorRingPercent !== null)
+      : (normalizedTool === "cursor" || normalizedTool === "antigravity") && (cursorBatteryPercent !== null || cursorRingPercent !== null)
         ? `avatar_${normalizedTool}_${normalizedStatus}${cursorBatteryPercent !== null ? `_battery_${cursorBatteryPercent}` : ""}${cursorRingPercent !== null ? `_ring_${cursorRingPercent}` : ""}.jpg`
       : `avatar_${normalizedTool}_${normalizedStatus}${useFastCodexAvatar ? "_fast" : ""}.jpg`,
   };
@@ -1000,9 +1002,21 @@ async function getOrUploadAvatarKey(
   const normalizedTool = normalizeAvatarTool(tool);
   const normalizedStatus = normalizeAvatarStatus(status);
   const codexUsage = normalizedTool === "codex" ? await resolveCodexAvatarUsage(usageHints.codexUsage) : null;
+  let antigravityMeters: { battery: number | null; ring: number | null } | null = null;
+  if (normalizedTool === "antigravity") {
+    try {
+      const usage = usageHints.antigravityUsage === undefined
+        ? await getCachedAntigravityUsageSummary(config.antigravity?.path || "agy")
+        : usageHints.antigravityUsage;
+      if (usage) antigravityMeters = antigravityAvatarMeters(usage, usageHints.antigravityModel ?? config.antigravity?.model ?? "");
+    } catch {
+      // Native usage can be unavailable with API-key auth or network failures.
+      console.warn(`[${ts()}] [AVATAR] Antigravity quota unavailable; keeping the agent badge without quota meters`);
+    }
+  }
   const cursorMeters = normalizedTool === "cursor"
     ? await resolveCursorAvatarMeters(usageHints.cursorUsage)
-    : null;
+    : antigravityMeters;
   const cursorBatteryPercent = cursorMeters?.battery ?? null;
   const cursorRingPercent = cursorMeters?.ring ?? null;
   const fastMode = normalizedTool === "codex" && usageHints.fastMode === true;
