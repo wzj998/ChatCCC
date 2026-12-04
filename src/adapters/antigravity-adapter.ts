@@ -17,6 +17,8 @@ const running = new Map<string, () => Promise<void>>();
 interface AntigravityOptions {
   enabled?: boolean;
   path?: string;
+  model?: string;
+  effort?: string;
   store?: CursorSessionMetaStore;
 }
 
@@ -45,6 +47,8 @@ function toBlock(update: SessionUpdate): UnifiedBlock | undefined {
 export function createAntigravityAdapter({
   enabled = false,
   path = "agy",
+  model = "",
+  effort = "",
   store = sessionStore,
 }: AntigravityOptions = {}): ToolAdapter {
   function connect(
@@ -98,6 +102,35 @@ export function createAntigravityAdapter({
 
     return {
       peer: connection.agent,
+      async configureSession(sessionId: string, state: {
+        models?: { currentModelId?: string; availableModels?: readonly { modelId: string }[] } | null;
+        configOptions?: readonly { id: string; currentValue?: unknown; options?: unknown }[] | null;
+      }): Promise<string | undefined> {
+        let settings = state.configOptions;
+        const contains = (options: unknown, value: string): boolean => Array.isArray(options)
+          && options.some(option => option && typeof option === "object"
+            && (option.value === value || contains(option.options, value)));
+        const apply = async (configId: string, value: string) => {
+          const option = settings?.find(item => item.id === configId);
+          if (!option || !contains(option.options, value)) {
+            throw new Error("Antigravity 当前会话不支持所选配置：" + configId + "=" + value);
+          }
+          const result = await connection.agent.request(agent.session.setConfigOption, { sessionId, configId, value });
+          settings = result.configOptions;
+          if (settings?.find(item => item.id === configId)?.currentValue !== value) {
+            throw new Error("Antigravity 未确认配置生效：" + configId);
+          }
+        };
+        if (model.trim()) await apply("model", model.trim());
+        if (effort.trim()) await apply("thought_level", effort.trim().toLowerCase());
+        const family = settings?.find(item => item.id === "model")?.currentValue;
+        const thinking = settings?.find(item => item.id === "thought_level")?.currentValue;
+        const available = state.models?.availableModels;
+        const candidate = typeof family === "string" && typeof thinking === "string" ? family + "-" + thinking : undefined;
+        if (candidate && available?.some(item => item.modelId === candidate)) return candidate;
+        if (typeof family === "string" && available?.some(item => item.modelId === family)) return family;
+        return state.models?.currentModelId;
+      },
       async initialize() {
         const result = await connection.agent.request(agent.initialize, {
           protocolVersion: PROTOCOL_VERSION,
@@ -129,8 +162,10 @@ export function createAntigravityAdapter({
       const connection = connect(cwd, signal);
       try {
         await connection.initialize();
-        const { sessionId } = await connection.peer.request(agent.session.new, { cwd, mcpServers: [] });
-        await store.set(sessionId, { cwd });
+        const created = await connection.peer.request(agent.session.new, { cwd, mcpServers: [] });
+        const { sessionId } = created;
+        const observedModel = await connection.configureSession(sessionId, created);
+        await store.set(sessionId, { cwd, ...(observedModel ? { model: observedModel } : {}) });
         return { sessionId };
       } finally {
         await connection.dispose();
@@ -154,6 +189,8 @@ export function createAntigravityAdapter({
       try {
         await connection.initialize();
         const resumed = await connection.peer.request(agent.session.resume, { sessionId, cwd, mcpServers: [] });
+        const observedModel = await connection.configureSession(sessionId, resumed);
+        if (observedModel) await store.set(sessionId, { cwd, model: observedModel });
         const modeId = mode ? "plan" : "default";
         const availableMode = resumed.modes?.availableModes.some((entry) => entry.id === modeId);
         if (mode && !availableMode) throw new Error("Antigravity 当前会话未提供 plan 模式。");

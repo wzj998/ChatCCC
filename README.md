@@ -286,6 +286,9 @@ DSH 引擎安装在 `~/.chatccc/engines/dsh/`，不加入 ChatCCC 的 `dependenc
 
 #### Antigravity CLI
 
+/new anti 与 /new antigravity 等价。可在本机 config.json 的 antigravity 配置中指定 model（例如 gemini-4-neon）和 effort（例如 high）；创建及恢复会话都会通过 ACP 配置接口应用并校验服务端回执，不会静默回退到默认模型。留空则跟随 CLI。模型值以当前账号 CLI 提供的模型选择器为准，不同模型支持的档位不同。
+
+
 安装 [Antigravity CLI](https://antigravity.google/download)，并用 `agy acp --help` 验证 ACP 可用。在 ChatCCC 的 `config.json` 中设置 `"antigravity": { "enabled": true, "path": "agy" }`。如果 `agy` 不在 PATH 中，`path` 可以填写可执行文件的绝对路径。
 
 在启动 ChatCCC 的环境中设置 `GEMINI_API_KEY`，然后在飞书或微信发送 `/new antigravity`。ChatCCC 通过 `agy acp` 使用 [Gemini API Key 认证](https://antigravity.google/docs/ide/extensions/acp/#authentication)。API 用量和地区资格由 Gemini API 处理。普通会话使用 --dangerously-skip-permissions，不主动启用 CLI 沙箱，ACP 权限请求优先选择 allow_always，再选择 allow_once；没有允许选项时仍取消。此模式允许模型直接修改文件和执行命令，仅用于可信环境。/plan、/ask 保留沙箱并拒绝权限请求。不设置 GEMINI_API_KEY 时使用已登录 Google 个人账号（oauth-personal）；首次运行 agy acp --login 完成授权。系统及组织策略仍可限制操作。

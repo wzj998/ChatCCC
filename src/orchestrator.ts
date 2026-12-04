@@ -437,6 +437,7 @@ function formatCursorUsageSummary(usage: CursorUsageSummary | CursorUsageReport)
 function usageHelpLine(tool: string): string {
   if (tool === "codex") return "\n发送 **/usage** 查看 Codex 实际存在的 5h/7天用量窗口，以及查询/使用主动重置卡。";
   if (tool === "cursor") return "\n发送 **/usage** 查看 Cursor 用量。";
+  if (tool === "antigravity") return "\n发送 **/usage** 查看 Antigravity 订阅额度。";
   return "";
 }
 
@@ -1582,14 +1583,14 @@ async function handleCommandInternal(
 
   if (isCommandText && (textLower === "/new" || textLower.startsWith("/new "))) {
     const toolArg = text.slice(5).trim().toLowerCase();
-    const tool = toolArg || resolveDefaultAgentTool();
+    const tool = toolArg === "anti" ? "antigravity" : toolArg || resolveDefaultAgentTool();
     logTrace(tid, "BRANCH", { cmd: "/new", tool });
     if (!isAgentTool(tool)) {
       logTrace(tid, "DONE", { outcome: "new_invalid_tool", tool });
       await platform.sendCard(
         chatId,
         "Error",
-        `未知的工具类型: "${toolArg}"。支持: claude (Claude Code), cursor (Cursor), codex (Codex), ccc (CCC Agent), dsh (DeepSeek Harness), antigravity (Antigravity CLI)。`,
+        `未知的工具类型: "${toolArg}"。支持: claude (Claude Code), cursor (Cursor), codex (Codex), ccc (CCC Agent), dsh (DeepSeek Harness), antigravity / anti (Antigravity CLI)。`,
         "red",
       );
       return;
