@@ -276,6 +276,9 @@ ChatCCC 通过 Anthropic Claude Agent SDK 调用 Claude Code 能力。SDK 引擎
 
 全局安装的 claude CLI 与 ChatCCC 管理的 SDK 引擎相互独立；升级前者不会安装后者。当前内置引擎目标为 Claude Agent SDK 0.3.336；在设置页点击“安装引擎”会独立下载并校验所需会话接口，成功后原子激活，无需重新配置账号或 API Key。SDK 0.3 使用稳定 query 接口创建及恢复会话，旧版 V2 SDK 仍兼容；更新引擎适配代码后需要重启 ChatCCC。
 
+Claude SDK 启用真实增量事件用于进度和停滞保护：思考、签名、回复正文或工具参数产生非空增量才刷新心跳（块开始用于标记阶段），不把上游 ping、空事件或定时器当成工作。思考正文和签名不会通过增量事件转发；完整助手消息仍是正文来源，避免重复输出。上下文压缩状态单独显示，成功 result 仍是本轮结束依据。默认 3 分钟阈值、模型和 effort 不变；网关若不提供流式增量，客户端不能伪造进展。
+
+
 SDK 始终使用其内置的 Claude Code CLI（档位 b），不依赖用户自行安装的 `claude` 命令。本机完成 Claude Code 登录后即可使用（SDK 复用 `~/.claude` 登录态）；同时支持官方和第三方 Anthropic 兼容 API：使用官方服务无需额外配置，使用第三方 API 则填写 `claude.apiKey` 和 `claude.baseUrl`。`claude.model`、`claude.subagentModel`、`claude.effort`、`claude.apiKey`、`claude.baseUrl` 均为选填；`claude.maxTurn` 控制每次对话的最大轮数（默认 0，即无限制）。填写后会把对应配置传给 Claude Agent SDK；留空则以 `~/.claude/settings.json` 为准。
 
 #### DeepSeek Harness
@@ -442,7 +445,7 @@ ChatCCC 通过 Codex 的 **app-server 模式**（一个常驻进程 + WebSocket 
 
 **微信：** 扫码登录后，在机器人私聊里发送 `/new` 或指定 Agent 的 `/new ...` 命令即可开始。功能与飞书基本一致，但展示为纯文本。
 
-**会话停滞保护：** 只有 Agent 明确进入“生成回复中”后，连续没有新增回复字符或推理进展心跳且尚未报告权威终态，ChatCCC 才判定停滞：**DeepCCC（CCC Agent）默认等待 10 分钟，其他 Agent 仍为 3 分钟**。触发后结束旧执行，并优先补发一次“完成了吗？如果没完成继续”；恢复轮使用同一阈值，再次停滞时不再递归续跑，日志及恢复失败提示会显示对应时长。这是 ChatCCC 的流式无进展保护，不是整轮时长上限，也不修改模型服务或工具超时；独立 DeepCCC CLI/Web 不受此看门狗配置影响。启动、上下文压缩、思考、搜索和工具调用阶段不会触发这项回复停滞计时；DeepCCC 关闭 streaming 时只会在请求完成后一次性返回结果，因此不会启用这项基于流式进度的停滞检测。其中 CCC Agent 会单独显示“压缩上下文中”，压缩最多等待 5 分钟，失败时直接报告具体原因且不自动重放。`/new claude` 和 `/new cursor` 等创建会话操作仍有独立的 3 分钟 init 超时，进程资源监控也继续负责识别真正僵死。Codex 只有 `turn.completed` 才算权威终态，阶段性的 `agent_message` 不算；任一 Agent 报告权威终态后若输出流仍超过 10 秒未关闭，ChatCCC 会强制清理该 CLI 并按正常完成收尾，不会重复询问 Agent。
+**会话停滞保护：** 只有 Agent 明确进入“生成回复中”后，连续没有新增回复字符或推理进展心跳且尚未报告权威终态，ChatCCC 才判定停滞：**DeepCCC（CCC Agent）默认等待 10 分钟，其他 Agent 仍为 3 分钟**。触发后结束旧执行，并优先补发一次“完成了吗？如果没完成继续”；恢复轮使用同一阈值，再次停滞时不再递归续跑，日志及恢复失败提示会显示对应时长。这是 ChatCCC 的流式无进展保护，不是整轮时长上限，也不修改模型服务或工具超时；独立 DeepCCC CLI/Web 不受此看门狗配置影响。启动、上下文压缩、搜索和工具调用阶段不计入回复停滞窗口；思考和回复阶段收到实际内容增量时刷新计时，没有真实进展仍受保护；DeepCCC 关闭 streaming 时只会在请求完成后一次性返回结果，因此不会启用这项基于流式进度的停滞检测。其中 CCC Agent 会单独显示“压缩上下文中”，压缩最多等待 5 分钟，失败时直接报告具体原因且不自动重放。`/new claude` 和 `/new cursor` 等创建会话操作仍有独立的 3 分钟 init 超时，进程资源监控也继续负责识别真正僵死。Codex 只有 `turn.completed` 才算权威终态，阶段性的 `agent_message` 不算；任一 Agent 报告权威终态后若输出流仍超过 10 秒未关闭，ChatCCC 会强制清理该 CLI 并按正常完成收尾，不会重复询问 Agent。
 
 **CCC Agent 代码搜索：** `search_code` 使用项目自带的跨平台 ripgrep，不要求系统另行安装 `rg`。如果当前平台没有可用的 bundled/system ripgrep，会自动降级为内置 Node 搜索，并继续支持常用正则、glob、结果上限、中止和超时控制。
 

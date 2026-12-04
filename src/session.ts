@@ -383,8 +383,8 @@ function formatAutoEndedReply(finalReply: string): string {
 }
 
 /**
- * 只监控明确的回复生成阶段。启动、压缩、思考、工具调用和搜索都有各自的
- * 状态或资源保护，不能把它们消耗的时间算入回复停滞窗口。
+ * 思考与回复都监控真实内容进展；收到增量心跳会刷新窗口，持续沉默仍受保护。
+ * 启动、压缩、工具调用和搜索由各自状态或资源保护负责，不计入本窗口。
  */
 function monitorsOutputProgress(kind: AgentActivityKind): boolean {
   return kind === "responding" || kind === "thinking";

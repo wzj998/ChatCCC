@@ -1080,6 +1080,40 @@ describe("runAgentSession response stall watchdog", () => {
     if (tempDir) await rm(tempDir, { recursive: true, force: true });
   });
 
+  it.each(["reasoning","responding"] as const)("keeps real Claude %s heartbeats alive but still ends a later silence",async phase=>{
+    vi.setSystemTime(0);
+    _setResponseStallTimeoutForTest(100);_setResponseStallCheckIntervalForTest(10);
+    _setProcessAliveForTest(()=>true);
+    const platform=mockPlatform("feishu");setSessionPlatform(platform);
+    const sid="sid-claude-heartbeat-"+phase,cid="chat-claude-heartbeat-"+phase;
+    bindChatToSession(sid,cid);recordLastActiveChat(sid,cid);
+    const closeSession=vi.fn();
+    const adapter:ToolAdapter={
+      displayName:"Claude",sessionDescPrefix:"Claude Code Session:",
+      createSession:async()=>({sessionId:sid}),getSessionInfo:async()=>({sessionId:sid,cwd:"F:/repo"}),closeSession:async()=>{},
+      prompt:async function*(_sid,_text,_cwd,signal,options) {
+        options?.onSessionCreated?.(closeSession);
+        yield {type:"assistant",blocks:[{type:"agent_progress",phase}]};
+        await new Promise<void>(resolve=>setTimeout(resolve,80));
+        yield {type:"assistant",blocks:[{type:"agent_progress",phase}]};
+        await new Promise<void>(resolve=>{if(signal?.aborted)resolve();else signal?.addEventListener("abort",()=>resolve(),{once:true});});
+      },
+    };
+    _setAdapterForToolForTest("claude",adapter);
+    const run=runAgentSession(sid,"test",platform,cid,0,"claude",undefined,{autoRecovery:true});
+    await vi.waitFor(()=>expect(activePrompts.get(sid)?.responseProgress).toBeDefined());
+    const before=activePrompts.get(sid)!.responseProgress!.unchangedSince;
+    await vi.advanceTimersByTimeAsync(80);
+    expect(activePrompts.get(sid)?.responseProgress?.unchangedSince).toBeGreaterThan(before);
+    const beat=activePrompts.get(sid)!.responseProgress!.unchangedSince;
+    await vi.advanceTimersByTimeAsync(Math.max(0,beat+99-Date.now()));
+    expect(closeSession).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(25);await run;
+    expect(closeSession).toHaveBeenCalledOnce();
+    expect(mockStreamStates.get(sid)?.status).toBe("auto_ended");
+    expect(mockStreamStates.get(sid)?.finalReply).toBe("");
+  });
+
   it("auto-ends adapters with stall detection after three minutes of unchanged reply characters, including zero", async () => {
     vi.setSystemTime(0);
     _resetResponseStallTimeoutForTest();

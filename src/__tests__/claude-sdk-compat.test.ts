@@ -10,13 +10,13 @@ describe("Claude SDK stable query compatibility",()=>{
   const m=fixture(),sdk=normalizeClaudeSdkModule(m);const options={cwd:"workspace",model:"model",permissionMode:"plan"};
   const s=sdk.unstable_v2_createSession(options);expect(m.query).not.toHaveBeenCalled();
   await s.send("hello");const messages=[];for await(const x of s.stream())messages.push(x);
-  expect(m.query).toHaveBeenCalledWith({prompt:"hello",options});
+  expect(m.query).toHaveBeenCalledWith({prompt:"hello",options:{...options,includePartialMessages:true}});
   expect(messages).toHaveLength(2);s.close();s.close();expect(m.close).toHaveBeenCalledOnce();
  });
  it("resumes the exact session and preserves permission and cancellation options",async()=>{
   const m=fixture(),sdk=normalizeClaudeSdkModule(m);const controller=new AbortController();
   const s=sdk.unstable_v2_resumeSession("resume-id",{abortController:controller,permissionMode:"plan"});
-  await s.send("continue");expect(m.query).toHaveBeenCalledWith({prompt:"continue",options:{abortController:controller,permissionMode:"plan",resume:"resume-id"}});
+  await s.send("continue");expect(m.query).toHaveBeenCalledWith({prompt:"continue",options:{abortController:controller,permissionMode:"plan",includePartialMessages:true,resume:"resume-id"}});
   s.close();
  });
  it("retains the legacy V2 implementation unchanged",()=>{

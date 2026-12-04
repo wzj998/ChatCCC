@@ -94,6 +94,13 @@ describe("agent activity", () => {
     expect(updateAgentActivity(tracker, { type: "agent_progress", phase: "reasoning" }, 5_000)).toBe(false);
   });
 
+  it("labels streamed reply progress as responding without appending reasoning",()=>{
+    const tracker=createAgentActivityTracker(1000);
+    updateAgentActivity(tracker,{type:"agent_progress",phase:"reasoning"},2000);
+    expect(updateAgentActivity(tracker,{type:"agent_progress",phase:"responding"},3000)).toBe(true);
+    expect(tracker.activity).toEqual({kind:"responding",startedAt:3000});
+  });
+
   it("formats longer elapsed time without decorative animation", () => {
     expect(formatAgentActivityTitle({ kind: "thinking", startedAt: 1_000 }, 74_000)).toBe("思考中 · 1分13秒");
   });

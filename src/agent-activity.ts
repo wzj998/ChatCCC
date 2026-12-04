@@ -109,7 +109,7 @@ export function updateAgentActivity(
 
   switch (block.type) {
     case "agent_progress":
-      return setActivity(tracker, { kind: "thinking", startedAt: now });
+      return setActivity(tracker, { kind: block.phase === "responding" ? "responding" : "thinking", startedAt: now });
     case "text_reset":
       return setActivity(tracker, { kind: "responding", startedAt: now });
     case "agent_status":
