@@ -1337,6 +1337,14 @@ describe("handleCommand WeChat processing ack", () => {
     );
   });
 
+  it.each(["/new anti","/new antigravity"])("creates the same canonical Antigravity session with %s",async command=>{
+    const platform=mockPlatform("feishu");
+    _setAdapterForToolForTest("antigravity",mockAdapter("agy-alias-session"));
+    await handleCommand(platform,command,"anti-alias-source","ou-user",Date.now(),"p2p");
+    expect(platform.sendCard).toHaveBeenCalledWith("feishu-group","Antigravity CLI Session Ready",expect.any(String),"green");
+    expect((await loadSessionRegistryForBinding())["feishu-group"]?.tool).toBe("antigravity");
+  });
+
   it("advertises /usage in new Codex and Cursor session ready messages", async () => {
     const codexPlatform = mockPlatform("feishu");
     _setAdapterForToolForTest("codex", mockAdapter("sid-codex"));

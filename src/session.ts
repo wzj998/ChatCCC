@@ -642,7 +642,7 @@ export function getEffectiveModelForTool(tool: string, sessionId?: string): stri
   if (tool === "codex") return config.codex.model;
   if (tool === "ccc") return config.ccc.model;
   if (tool === "dsh") return config.dsh.model;
-  if (tool === "antigravity") return "";
+  if (tool === "antigravity") return config.antigravity?.model || "";
   return CLAUDE_MODEL;
 }
 
@@ -651,7 +651,7 @@ export function getEffectiveEffortForTool(tool: string, sessionId?: string): str
     const override = sessionEffortOverrides.get(sessionId);
     if (override) return override;
   }
-  if (tool === "claude" || tool === "codex" || tool === "ccc") {
+  if (tool === "claude" || tool === "codex" || tool === "ccc" || tool === "antigravity") {
     return getDefaultEffortForTool(tool);
   }
   return "";
@@ -782,7 +782,7 @@ export function getAdapterForTool(tool: string, sessionId?: string): ToolAdapter
 
   let adapter: ToolAdapter;
   if (tool === "antigravity") {
-    adapter = createAntigravityAdapter(config.antigravity);
+    adapter = createAntigravityAdapter({ ...config.antigravity, model: effectiveModel || undefined, effort: effectiveEffort || undefined });
   } else if (tool === "cursor") {
     adapter = createCursorAdapter({ model: effectiveModel || undefined });
   } else if (tool === "codex") {

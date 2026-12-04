@@ -167,6 +167,10 @@ export interface AntigravityConfig {
   enabled: boolean;
   defaultAgent: boolean;
   path: string;
+  /** ACP model picker value, e.g. gemini-4-neon; empty follows the CLI. */
+  model?: string;
+  /** ACP thought_level value; empty follows the CLI. */
+  effort?: string;
 }
 
 export interface DshConfig {
@@ -271,6 +275,8 @@ export function getAllModelsForTool(tool: string, cfg: AppConfig = config): stri
   } else if (tool === "dsh") {
     collect(cfg.dsh.model);
     collect(cfg.dsh.alternativeModel);
+  } else if (tool === "antigravity") {
+    collect(cfg.antigravity?.model);
   }
 
   return Array.from(seen).slice(0, 100);
@@ -284,6 +290,7 @@ export function getAllEffortsForTool(tool: string): string[] {
   if (tool === "claude") return [...CLAUDE_EFFORT_LEVELS];
   if (tool === "codex") return [...CODEX_EFFORT_LEVELS];
   if (tool === "ccc") return [...CCC_EFFORT_LEVELS];
+  if (tool === "antigravity") return ["low", "medium", "high", "xhigh"];
   return [];
 }
 
@@ -291,6 +298,7 @@ export function getDefaultEffortForTool(tool: AgentTool, cfg: AppConfig = config
   if (tool === "claude") return cfg.claude.effort;
   if (tool === "codex") return cfg.codex.effort;
   if (tool === "ccc") return cfg.ccc.effort;
+  if (tool === "antigravity") return cfg.antigravity?.effort || "";
   return "";
 }
 
@@ -639,7 +647,7 @@ function loadConfig(): AppConfig {
       compactionTimeoutMs?: unknown;
       contextWindow?: unknown;
     };
-    antigravity?: { enabled?: unknown; defaultAgent?: unknown; path?: unknown };
+    antigravity?: { enabled?: unknown; defaultAgent?: unknown; path?: unknown; model?: unknown; effort?: unknown };
     dsh?: {
       enabled?: unknown;
       defaultAgent?: unknown;
@@ -853,6 +861,8 @@ function loadConfig(): AppConfig {
       enabled: antigravityEnabled,
       defaultAgent: defaultTool === "antigravity",
       path: normalizeOptionalConfigField(antigravityRaw.path, { label: "antigravity.path" }) || "agy",
+      model: normalizeOptionalConfigField(antigravityRaw.model, { label: "antigravity.model" }),
+      effort: normalizeOptionalConfigField(antigravityRaw.effort, { label: "antigravity.effort" }).toLowerCase(),
     },
     dsh: {
       enabled: dshEnabled,

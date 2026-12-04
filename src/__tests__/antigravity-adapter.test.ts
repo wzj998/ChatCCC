@@ -131,3 +131,37 @@ describe("Antigravity same-connection steering", () => {
     expect(rejected).toHaveBeenCalledTimes(rejectSteer?1:0);
   });
 });
+
+describe("Antigravity explicit model and thinking level",()=>{
+ it.each([false,true])("pins Neon/High and rejects unadvertised models (invalid=%s)",async invalid=>{
+  vi.stubEnv("GEMINI_API_KEY","");
+  const requests:any[]=[];
+  const config=(model="gemini-4-hydrogen",effort="medium")=>[
+   {id:"model",name:"Model",type:"select",currentValue:model,options:[{value:"gemini-4-hydrogen",name:"Hydrogen"},{value:"gemini-4-neon",name:"Neon"}]},
+   {id:"thought_level",name:"Thinking",type:"select",currentValue:effort,options:[{value:"medium",name:"Medium"},{value:"high",name:"High"}]}
+  ];
+  spawn.mockImplementation(()=>{
+   const stdin=new PassThrough(),stdout=new PassThrough(),stderr=new PassThrough();
+   const send=(x:object)=>stdout.write(JSON.stringify({jsonrpc:"2.0",...x})+"\n");
+   createInterface({input:stdin}).on("line",line=>{
+    const {id,method,params}=JSON.parse(line);if(!method)return;requests.push({method,params});
+    if(method==="initialize")send({id,result:{protocolVersion:1,authMethods:[{id:"oauth-personal",name:"Google"}],agentCapabilities:{sessionCapabilities:{resume:{}}}}});
+    else if(method==="session/new"||method==="session/resume")send({id,result:{sessionId:"pinned-session",models:{currentModelId:"gemini-4-hydrogen-high",availableModels:[{modelId:"gemini-4-neon-high",name:"Neon High"}]},configOptions:config()}});
+    else if(method==="session/set_config_option")send({id,result:{configOptions:config("gemini-4-neon",params.configId==="thought_level"?params.value:"medium")}});
+    else if(method==="session/prompt"){send({method:"session/update",params:{sessionId:params.sessionId,update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text:"OK"}}}});send({id,result:{stopReason:"end_turn"}});}
+    else send({id,result:{}});
+   });return Object.assign(new PassThrough(),{stdin,stdout,stderr});
+  });
+  const store={get:vi.fn(),set:vi.fn()};
+  const a=createAntigravityAdapter({enabled:true,model:invalid?"unknown-model":"gemini-4-neon",effort:"high",store});
+  if(invalid) {
+    await expect(a.createSession(process.cwd())).rejects.toThrow("所选配置");
+    expect(requests.some(x=>x.method==="session/prompt")).toBe(false);
+    return;
+  }
+  const sid=(await a.createSession(process.cwd())).sessionId;
+  for await(const _ of a.prompt(sid,"hello",process.cwd())){}
+  expect(requests.filter(x=>x.method==="session/set_config_option").map(x=>[x.params.configId,x.params.value])).toEqual([["model","gemini-4-neon"],["thought_level","high"],["model","gemini-4-neon"],["thought_level","high"]]);
+  expect(store.set).toHaveBeenLastCalledWith(sid,{cwd:process.cwd(),model:"gemini-4-neon-high"});
+ });
+});
