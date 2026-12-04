@@ -333,7 +333,7 @@ export interface ClaudeSdkSessionInfo {
   [key: string]: unknown;
 }
 
-/** 动态加载的 SDK 模块接口（unstable_v2_* API 保持与 SDK 0.2.133 一致） */
+/** 动态加载的 SDK 模块接口（加载时兼容旧版 V2，并将稳定 query 接口归一化） */
 export interface ClaudeSdkModule {
   unstable_v2_createSession(options: unknown): ClaudeSdkSession;
   unstable_v2_resumeSession(sessionId: string, options: unknown): ClaudeSdkSession;
@@ -343,17 +343,56 @@ export interface ClaudeSdkModule {
   ): Promise<ClaudeSdkSessionInfo | null | undefined>;
 }
 
+/** Normalize legacy V2 sessions and SDK 0.3's stable one-turn query API. */
+export function normalizeClaudeSdkModule(value: unknown): ClaudeSdkModule {
+  if (!value || typeof value !== "object") throw new Error("Claude SDK module is invalid");
+  const sdk = value as Record<string, unknown>;
+  if (typeof sdk.getSessionInfo !== "function") throw new Error("Claude SDK lacks getSessionInfo");
+  if (typeof sdk.unstable_v2_createSession === "function" && typeof sdk.unstable_v2_resumeSession === "function") {
+    return sdk as unknown as ClaudeSdkModule;
+  }
+  if (typeof sdk.query !== "function") throw new Error("Claude SDK lacks a supported session API");
+  type QueryStream = AsyncIterable<SdkMessageLike> & { close(): void };
+  const query = sdk.query as (args: { prompt: string; options: Record<string, unknown> }) => QueryStream;
+  const create = (options: unknown, resume?: string): ClaudeSdkSession => {
+    let stream: QueryStream | undefined;
+    let closed = false;
+    return {
+      async send(text) {
+        if (closed) throw new Error("Claude SDK session is closed");
+        if (stream) throw new Error("Claude SDK query session already received a prompt");
+        const settings = options && typeof options === "object" ? options as Record<string, unknown> : {};
+        stream = query({ prompt: text, options: { ...settings, ...(resume ? { resume } : {}) } });
+      },
+      async *stream() {
+        if (!stream) throw new Error("Send a prompt before streaming the Claude SDK query");
+        for await (const message of stream) yield message;
+      },
+      close() {
+        if (closed) return;
+        closed = true;
+        stream?.close();
+      },
+    };
+  };
+  return {
+    unstable_v2_createSession: options => create(options),
+    unstable_v2_resumeSession: (sessionId, options) => create(options, sessionId),
+    getSessionInfo: sdk.getSessionInfo as ClaudeSdkModule["getSessionInfo"],
+  };
+}
+
 let sdkModulePromise: Promise<ClaudeSdkModule> | null = null;
 
 /**
  * 按需加载 Claude Code 引擎（Agent SDK）。SDK 不在 chatccc 的 dependencies 中，
- * 首次使用前需在设置页「Claude Code」卡片点「安装引擎」下载到 ~/.chatccc/claude-sdk/。
+ * 首次使用前需在设置页「Claude Code」卡片点「安装引擎」下载到 ~/.chatccc/engines/claude/versions/。
  */
 export function loadClaudeSdkModule(): Promise<ClaudeSdkModule> {
   if (!sdkModulePromise) {
     sdkModulePromise = engineManager.getEntryPath("claude")
       .then((entryPath) => import(pathToFileURL(entryPath).href))
-      .then((m) => m as unknown as ClaudeSdkModule)
+      .then(normalizeClaudeSdkModule)
       .catch((err: unknown) => {
         sdkModulePromise = null;
         const detail = err instanceof Error ? err.message : String(err);

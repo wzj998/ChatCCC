@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 
 import { type EngineSpec, EngineManager } from "./engine-manager.ts";
 
-export const CLAUDE_ENGINE_VERSION = "0.2.133";
+export const CLAUDE_ENGINE_VERSION = "0.3.336";
 export const DSH_ENGINE_VERSION = "0.1.0-rc.6";
 
 const DSH_PACKAGES: Readonly<Record<string, string>> = {
@@ -109,10 +109,15 @@ export const ENGINE_SPECS: readonly EngineSpec[] = [
     version: CLAUDE_ENGINE_VERSION,
     packages: { "@anthropic-ai/claude-agent-sdk": CLAUDE_ENGINE_VERSION },
     entryRelativePath: join("node_modules", "@anthropic-ai", "claude-agent-sdk", "sdk.mjs"),
-    expectedBytes: 240 * 1024 * 1024,
+    expectedBytes: 384 * 1024 * 1024,
     minimumNodeVersion: "20.0.0",
     verifyRuntime: async (dir) => {
-      await import(pathToFileURL(join(dir, "node_modules", "@anthropic-ai", "claude-agent-sdk", "sdk.mjs")).href);
+      const sdk = await import(pathToFileURL(join(dir, "node_modules", "@anthropic-ai", "claude-agent-sdk", "sdk.mjs")).href);
+      const legacy = typeof sdk.unstable_v2_createSession === "function"
+        && typeof sdk.unstable_v2_resumeSession === "function";
+      if ((!legacy && typeof sdk.query !== "function") || typeof sdk.getSessionInfo !== "function") {
+        throw new Error("Claude Agent SDK 缺少所需会话接口（query 或 V2 session，以及 getSessionInfo）");
+      }
     },
   },
   {
