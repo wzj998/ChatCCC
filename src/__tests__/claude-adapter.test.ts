@@ -331,12 +331,12 @@ describe("normalizeSdkMessage", () => {
     expect(result).toBeNull();
   });
 
-  it("skips thinking block with empty thinking string", () => {
+  it("keeps a received empty thinking block as private phase progress", () => {
     const result = normalizeSdkMessage({
       type: "assistant",
       message: { content: [{ type: "thinking", thinking: "" }] },
     });
-    expect(result!.blocks).toEqual([]);
+    expect(result!.blocks).toEqual([{ type: "agent_progress", phase: "reasoning" }]);
   });
 
   it("skips text block with empty text string", () => {

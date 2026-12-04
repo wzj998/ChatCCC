@@ -47,6 +47,13 @@ interface SdkContentBlock {
 }
 
 interface SdkMessageLike {
+  parent_tool_use_id?: string | null;
+  status?: "compacting" | null;
+  event?: {
+    type?: string;
+    content_block?: { type?: string };
+    delta?: { type?: string; text?: string; thinking?: string; signature?: string; partial_json?: string };
+  };
   type?: string;
   subtype?: string;
   result?: string;
@@ -197,6 +204,32 @@ function logMcpConfig(): void {
 }
 
 export function normalizeSdkMessage(msg: SdkMessageLike): UnifiedStreamMessage | null {
+  if (msg.type === "stream_event") {
+    // Only real root-turn content is liveness evidence. Never synthesize timer
+    // heartbeats, echo private reasoning/signatures, or append partial text again.
+    if (msg.parent_tool_use_id) return null;
+    const event = msg.event;
+    let phase: "reasoning" | "responding" | undefined;
+    if (event?.type === "content_block_start") {
+      const type = event.content_block?.type;
+      if (type === "thinking" || type === "redacted_thinking") phase = "reasoning";
+      else if (type === "text" || type === "tool_use") phase = "responding";
+    } else if (event?.type === "content_block_delta") {
+      const delta = event.delta;
+      if ((delta?.type === "thinking_delta" && delta.thinking)
+          || (delta?.type === "signature_delta" && delta.signature)) phase = "reasoning";
+      else if ((delta?.type === "text_delta" && delta.text)
+          || (delta?.type === "input_json_delta" && delta.partial_json)) phase = "responding";
+    }
+    return phase ? { type: "assistant", blocks: [{ type: "agent_progress", phase }] } : null;
+  }
+  if (msg.type === "system" && msg.subtype === "status") {
+    if (msg.parent_tool_use_id) return null;
+    if (msg.status === "compacting") return { type: "system", blocks: [{ type: "agent_status", status: "compacting" }] };
+    if (msg.status === null) return { type: "system", blocks: [{ type: "agent_status", status: "responding" }] };
+    return null;
+  }
+
   if (msg.type === "result" && (msg.subtype !== "success" || msg.is_error === true)) {
     throw new Error(`Claude 执行失败：${sanitizeTerminalErrorDetail(JSON.stringify(msg.errors ?? msg.result ?? msg.subtype ?? "未提供错误详情"))}`);
   }
@@ -218,6 +251,8 @@ export function normalizeSdkMessage(msg: SdkMessageLike): UnifiedStreamMessage |
     for (const block of msg.message.content) {
       if (block.type === "thinking" && block.thinking) {
         blocks.push({ type: "thinking", thinking: block.thinking });
+      } else if (block.type === "thinking") {
+        blocks.push({ type: "agent_progress", phase: "reasoning" });
       } else if (block.type === "tool_use") {
         blocks.push({
           type: "tool_use",
@@ -362,7 +397,7 @@ export function normalizeClaudeSdkModule(value: unknown): ClaudeSdkModule {
         if (closed) throw new Error("Claude SDK session is closed");
         if (stream) throw new Error("Claude SDK query session already received a prompt");
         const settings = options && typeof options === "object" ? options as Record<string, unknown> : {};
-        stream = query({ prompt: text, options: { ...settings, ...(resume ? { resume } : {}) } });
+        stream = query({ prompt: text, options: { ...settings, includePartialMessages: true, ...(resume ? { resume } : {}) } });
       },
       async *stream() {
         if (!stream) throw new Error("Send a prompt before streaming the Claude SDK query");

@@ -82,7 +82,7 @@ export interface UnifiedAgentStatusBlock {
 /** Invisible liveness signal; never contains private reasoning text. */
 export interface UnifiedAgentProgressBlock {
   type: "agent_progress";
-  phase: "reasoning";
+  phase: "reasoning" | "responding";
 }
 
 /** Clears text emitted by a rejected provider attempt before an internal retry. */
