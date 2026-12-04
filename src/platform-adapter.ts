@@ -6,12 +6,15 @@
  */
 
 import type { CursorUsageReport, CursorUsageSummary } from "./cursor-usage.ts";
+import type { AntigravityUsageSummary } from "./antigravity-usage.ts";
 import type { CodexUsageSummary } from "./feishu-api.ts";
 
 export interface ChatAvatarUsageHints {
   codexUsage?: CodexUsageSummary | null;
   cursorUsage?: CursorUsageSummary | CursorUsageReport | null;
   fastMode?: boolean;
+  antigravityUsage?: AntigravityUsageSummary | null;
+  antigravityModel?: string;
 }
 
 export interface PlatformAdapter {

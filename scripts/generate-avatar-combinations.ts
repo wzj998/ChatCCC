@@ -13,7 +13,7 @@ const BADGE_SIZE = 92;
 const BADGE_MARGIN = 10;
 const CANVAS_SIZE = 256;
 
-const ALL_AGENTS = ["claude", "cursor", "codex", "dsh"] as const;
+const ALL_AGENTS = ["claude", "cursor", "codex", "dsh", "antigravity"] as const;
 const STATUSES = ["new", "busy", "idle"] as const;
 
 async function main(): Promise<void> {

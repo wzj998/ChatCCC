@@ -665,13 +665,18 @@ export function getEffectiveFastModeForTool(tool: string, sessionId?: string): b
   return config.codex.fastMode;
 }
 
-function setSessionChatAvatar(
+async function setSessionChatAvatar(
   platform: PlatformAdapter,
   chatId: string,
   tool: string,
   status: string,
   sessionId: string,
 ): Promise<void> {
+  if (tool === "antigravity") {
+    let model = getEffectiveModelForTool(tool, sessionId);
+    try { model = (await getAdapterForTool(tool, sessionId).getSessionInfo(sessionId))?.model || model; } catch {}
+    return platform.setChatAvatar(chatId, tool, status, { antigravityModel: model });
+  }
   return getEffectiveFastModeForTool(tool, sessionId)
     ? platform.setChatAvatar(chatId, tool, status, { fastMode: true })
     : platform.setChatAvatar(chatId, tool, status);
@@ -2853,6 +2858,19 @@ async function resolveModelEffort(
   tool: string,
   sessionId: string,
 ): Promise<{ model: string; effort: string | null }> {
+  if (tool === "antigravity") {
+    // ACP-observed metadata is authoritative; never borrow Claude's global model.
+    let model = UNKNOWN_MODEL_PLACEHOLDER;
+    try {
+      const info = await getAdapterForTool(tool, sessionId).getSessionInfo(sessionId);
+      if (info?.model?.trim()) model = info.model;
+    } catch {
+      // Missing metadata must not mislabel the session as another provider.
+    }
+    const observedEffort = /-(xhigh|high|medium|low)$/.exec(model)?.[1];
+    const configuredEffort = getEffectiveEffortForTool(tool, sessionId);
+    return { model, effort: observedEffort ?? (configuredEffort.trim() || UNKNOWN_MODEL_PLACEHOLDER) };
+  }
   if (tool === "cursor") {
     let model = UNKNOWN_MODEL_PLACEHOLDER;
     try {

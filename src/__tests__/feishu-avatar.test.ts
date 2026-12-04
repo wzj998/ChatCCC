@@ -38,6 +38,10 @@ async function loadFeishuApiWithHome(homeDir: string, userDataDir: string) {
       getCursorUsageSummary: getCursorUsageSummaryMock,
     };
   });
+  vi.doMock("../antigravity-usage.ts", async (importOriginal) => ({
+    ...await importOriginal<typeof import("../antigravity-usage.ts")>(),
+    getCachedAntigravityUsageSummary: vi.fn(async () => ({ queriedAt: Date.now(), groups: [] })),
+  }));
   return import("../feishu-api.ts");
 }
 
@@ -103,6 +107,7 @@ describe("Plain avatar fallback", () => {
     vi.doUnmock("node:os");
     vi.doUnmock("../config.ts");
     vi.doUnmock("../cursor-usage.ts");
+    vi.doUnmock("../antigravity-usage.ts");
     vi.restoreAllMocks();
     getCursorUsageSummaryMock.mockReset();
     mockConfig.cursor.avatarBatteryMode = "apiPercent";
@@ -127,6 +132,93 @@ describe("Plain avatar fallback", () => {
     } finally {
       await rm(homeDir, { recursive: true, force: true });
       await rm(userDataDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["new", "busy", "idle"])("uses the Gemini badge for Antigravity %s without provider usage calls", async (status) => {
+    const homeDir = await mkdtemp(join(tmpdir(), "chatccc-avatar-home-"));
+    const userDataDir = await mkdtemp(join(tmpdir(), "chatccc-avatar-data-"));
+    const names: string[] = [], images: Buffer[] = [];
+    const fetchMock = mockAvatarUploadOnlyFetch(names, images);
+    try {
+      const { setChatAvatar } = await loadFeishuApiWithHome(homeDir, userDataDir);
+      await setChatAvatar("tenant-token", "chat_1", "antigravity", status);
+      expect(names).toEqual([`avatar_antigravity_${status}.jpg`]);
+      const expected = await sharp(join(process.cwd(), "images", "avatars", "combinations", `avatar_antigravity_${status}.png`)).flatten({ background: "#ffffff" }).jpeg({ quality: 92 }).toBuffer();
+      // Compare decoded badge region, not encoder metadata.
+      const crop = (input: Buffer) => sharp(input).extract({ left: 162, top: 162, width: 76, height: 76 }).raw().toBuffer();
+      const actualPixels = await crop(images[0]), expectedPixels = await crop(expected);
+      const mae = actualPixels.reduce((sum, value, index) => sum + Math.abs(value - expectedPixels[index]), 0) / actualPixels.length;
+      expect(mae).toBeLessThan(8);
+      const cache = JSON.parse(await readFile(join(userDataDir, "state", "avatar-image-keys.json"), "utf-8"));
+      expect(cache[`antigravity:${status}:plain`]).toBe("img_test");
+      expect(cache[`plain:${status}`]).toBeUndefined();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      await rm(homeDir, { recursive: true, force: true });
+      await rm(userDataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("draws weekly battery and five-hour ring independently and caches each balance", async () => {
+    const home = await mkdtemp(join(tmpdir(), "anti-avatar-home-"));
+    const data = await mkdtemp(join(tmpdir(), "anti-avatar-data-"));
+    const names: string[] = [], images: Buffer[] = [];
+    mockAvatarUploadOnlyFetch(names, images);
+    try {
+      const { setChatAvatar } = await loadFeishuApiWithHome(home, data);
+      const hints = (weekly: number, five: number) => ({
+        antigravityModel: "gemini-4-neon-high",
+        antigravityUsage: { queriedAt: 1, groups: [{ name: "Gemini Models", buckets: [
+          { name: "weekly", window: "weekly", remainingFraction: weekly },
+          { name: "five", window: "5h", remainingFraction: five },
+        ] }] },
+      });
+      await setChatAvatar("t", "chat_1", "antigravity", "busy", hints(.88, .63));
+      await setChatAvatar("t", "chat_1", "antigravity", "busy", hints(.88, .12));
+      await setChatAvatar("t", "chat_1", "antigravity", "busy", hints(.41, .12));
+      await setChatAvatar("t", "chat_1", "antigravity", "busy", hints(.41, .12));
+      expect(names).toEqual(["avatar_antigravity_busy_battery_88_ring_63.jpg", "avatar_antigravity_busy_battery_88_ring_12.jpg", "avatar_antigravity_busy_battery_41_ring_12.jpg"]);
+      const region = (image: Buffer, area: sharp.Region) => sharp(image).extract(area).raw().toBuffer();
+      const battery = { left: 44, top: 54, width: 76, height: 24 };
+      const ring = { left: 118, top: 238, width: 20, height: 12 };
+      const a = await region(images[0], battery), b = await region(images[1], battery);
+      const meanDifference = a.reduce((sum, value, index) => sum + Math.abs(value - b[index]), 0) / a.length;
+      expect(meanDifference).toBeLessThan(1);
+      expect(await region(images[1], battery)).not.toEqual(await region(images[2], battery));
+      expect(await region(images[0], ring)).not.toEqual(await region(images[1], ring));
+      const cache = JSON.parse(await readFile(join(data, "state", "avatar-image-keys.json"), "utf-8"));
+      expect(cache["antigravity:busy:quota-windows-v1:battery:88:ring:63"]).toBe("img_test");
+      const { getCachedAntigravityUsageSummary } = await import("../antigravity-usage.ts");
+      expect(getCachedAntigravityUsageSummary).not.toHaveBeenCalled();
+    } finally {
+      await rm(home, { recursive: true, force: true });
+      await rm(data, { recursive: true, force: true });
+    }
+  });
+
+  it("loads native quotas when absent, uses partner groups, and falls back safely on failure", async () => {
+    const home = await mkdtemp(join(tmpdir(), "anti-avatar-home-"));
+    const data = await mkdtemp(join(tmpdir(), "anti-avatar-data-"));
+    const names: string[] = [];
+    mockAvatarUploadOnlyFetch(names);
+    try {
+      const { setChatAvatar } = await loadFeishuApiWithHome(home, data);
+      const { getCachedAntigravityUsageSummary } = await import("../antigravity-usage.ts");
+      vi.mocked(getCachedAntigravityUsageSummary).mockResolvedValueOnce({ queriedAt: 1, groups: [
+        {name:"Gemini Models", buckets:[{name:"weekly",window:"weekly",remainingFraction:.99}]},
+        {name:"Claude and GPT models", buckets:[{name:"five",window:"5h",remainingFraction:0}]},
+      ] });
+      await setChatAvatar("t", "chat_1", "antigravity", "busy", { antigravityModel: "claude-opus-5-5" });
+      expect(names).toEqual(["avatar_antigravity_busy_ring_0.jpg"]);
+      vi.mocked(getCachedAntigravityUsageSummary).mockRejectedValueOnce(new Error("private diagnostic must not appear"));
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      await setChatAvatar("t", "chat_1", "antigravity", "idle", { antigravityModel: "gemini-4-neon-high" });
+      expect(names[1]).toBe("avatar_antigravity_idle.jpg");
+      expect(warn.mock.calls.flat().join(" ")).not.toContain("private diagnostic");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+      await rm(data, { recursive: true, force: true });
     }
   });
 
@@ -158,6 +250,7 @@ describe("Codex avatar usage battery", () => {
     vi.doUnmock("node:os");
     vi.doUnmock("../config.ts");
     vi.doUnmock("../cursor-usage.ts");
+    vi.doUnmock("../antigravity-usage.ts");
     vi.restoreAllMocks();
     getCursorUsageSummaryMock.mockReset();
     mockConfig.cursor.avatarBatteryMode = "apiPercent";
@@ -638,6 +731,7 @@ describe("Cursor avatar usage battery", () => {
     vi.doUnmock("node:os");
     vi.doUnmock("../config.ts");
     vi.doUnmock("../cursor-usage.ts");
+    vi.doUnmock("../antigravity-usage.ts");
     vi.restoreAllMocks();
     getCursorUsageSummaryMock.mockReset();
     mockConfig.cursor.avatarBatteryMode = "apiPercent";

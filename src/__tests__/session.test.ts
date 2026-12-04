@@ -988,7 +988,7 @@ describe("runAgentSession periodic avatar refresh", () => {
     if (registryFile) await rm(dirname(registryFile), { recursive: true, force: true });
   });
 
-  it.each(["codex", "cursor", "claude", "ccc"])(
+  it.each(["codex", "cursor", "claude", "ccc", "antigravity"])(
     "refreshes the busy avatar for %s every interval and stops after completion",
     async (tool) => {
       const sessionId = `sid-avatar-${tool}`;
@@ -1003,7 +1003,7 @@ describe("runAgentSession periodic avatar refresh", () => {
         displayName: tool,
         sessionDescPrefix: `${tool} Session:`,
         createSession: async () => ({ sessionId }),
-        getSessionInfo: async (sid) => ({ sessionId: sid, cwd: "/tmp" }),
+        getSessionInfo: async (sid) => ({ sessionId: sid, cwd: "/tmp", ...(tool === "antigravity" ? { model: "gemini-4-neon-high" } : {}) }),
         closeSession: async () => {},
         prompt: async function* () {
           yield { type: "assistant", blocks: [{ type: "text", text: "working" }] };
@@ -1044,6 +1044,9 @@ describe("runAgentSession periodic avatar refresh", () => {
 
       finishPrompt?.();
       await runPromise;
+      if (tool === "antigravity") {
+        expect(platform.setChatAvatar).toHaveBeenCalledWith(chatId, tool, "busy", { antigravityModel: "gemini-4-neon-high" });
+      }
       const callsAfterCompletion = vi.mocked(platform.setChatAvatar).mock.calls.length;
 
       await vi.advanceTimersByTimeAsync(100);
@@ -2578,6 +2581,30 @@ describe("getSessionStatus", () => {
     expect(status!.effort).toBeNull();
   });
 
+  it.each(["gemini-4-neon-high", "claude-opus-5-5"])("Antigravity status uses ACP-observed %s, not global Claude config", async (model) => {
+    mockSessionInfo("chat-anti", { sessionId: "sid-anti", tool: "antigravity" });
+    _setAdapterForToolForTest("antigravity", mockAdapter(() => ({ sessionId: "sid-anti", model })));
+    const status = await getSessionStatus("chat-anti");
+    expect(status!.model).toBe(model);
+  });
+
+  it.each(["missing", "error"])("Antigravity %s metadata stays unknown instead of borrowing Claude", async (mode) => {
+    mockSessionInfo("chat-anti", { sessionId: "sid-anti", tool: "antigravity" });
+    _setAdapterForToolForTest("antigravity", mockAdapter(() => {
+      if (mode === "error") throw new Error("metadata unavailable");
+      return { sessionId: "sid-anti" };
+    }));
+    expect((await getSessionStatus("chat-anti"))!.model).toBe(UNKNOWN_MODEL_PLACEHOLDER);
+  });
+
+  it("Antigravity effort reflects the observed ACP model variant", async () => {
+    mockSessionInfo("chat-anti", { sessionId: "sid-anti", tool: "antigravity" });
+    _setAdapterForToolForTest("antigravity", mockAdapter(() => ({ sessionId: "sid-anti", model: "gemini-4-neon-low" })));
+    const status = await getSessionStatus("chat-anti");
+    expect(status!.model).toBe("gemini-4-neon-low");
+    expect(status!.effort).toBe("low");
+  });
+
   it("CCC Agent 会话：model 来自 ccc 配置且 effort 恒为 null", async () => {
     mockSessionInfo("chat-ccc", { sessionId: "session-ccc", tool: "ccc" });
 
@@ -2771,6 +2798,14 @@ describe("getAllSessionsStatus", () => {
     });
     const result = await getAllSessionsStatus();
     expect(result.find(r => r.chatId === "chat-b")!.chatName).toBe("");
+  });
+
+  it("lists the ACP-observed Antigravity model in all-session status", async () => {
+    await recordSessionRegistry({ chatId: "anti-list", sessionId: "anti-list-id", tool: "antigravity", updatedAt: 100 });
+    _setAdapterForToolForTest("antigravity", mockAdapter(() => ({ sessionId: "anti-list-id", model: "gemini-4-neon-high" })));
+    const item = (await getAllSessionsStatus()).find(row => row.sessionId === "anti-list-id");
+    expect(item?.model).toBe("gemini-4-neon-high");
+    expect(item?.effort).toBe("high");
   });
 
   it("混合 claude + cursor 会话：各自取自己来源的 model/effort", async () => {

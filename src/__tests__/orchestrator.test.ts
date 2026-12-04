@@ -1072,6 +1072,9 @@ describe("handleCommand WeChat processing ack", () => {
     expect(platform.sendCard).toHaveBeenCalledWith("agy-chat", "Antigravity Usage", expect.stringContaining("98%"), "blue");
     expect(mockGetCodexUsageSummary).not.toHaveBeenCalled();
     expect(platform.createGroup).not.toHaveBeenCalled();
+    if (kind === "group") {
+      await vi.waitFor(() => expect(platform.setChatAvatar).toHaveBeenCalledWith("agy-chat", "antigravity", "idle", expect.objectContaining({ antigravityUsage: expect.objectContaining({ groups: expect.any(Array) }) })));
+    }
   });
 
   it("handles /usage without creating a new Feishu group", async () => {
@@ -1567,6 +1570,21 @@ describe("handleCommand WeChat processing ack", () => {
     const helpCard = vi.mocked(helpPlatform.sendRawCard).mock.calls.at(-1)?.[1] as string;
     expect(helpCard).toContain("/new ccc");
     expect(helpCard).toContain("CCC Agent");
+  });
+
+  it("shows Antigravity configuration instead of Claude for an unbound /model query", async () => {
+    const previous = { ...config.antigravity };
+    try {
+      config.claude.defaultAgent = config.cursor.defaultAgent = config.codex.defaultAgent = config.ccc.defaultAgent = config.dsh.defaultAgent = false;
+      config.antigravity.enabled = true;
+      config.antigravity.defaultAgent = true;
+      config.antigravity.model = "gemini-4-neon";
+      const platform = mockPlatform("wechat");
+      await handleCommand(platform, "/model", "anti-unbound", "ou-user", Date.now(), "p2p");
+      expect(platform.sendText).toHaveBeenCalledWith("anti-unbound", expect.stringContaining("当前模型 (antigravity): gemini-4-neon"));
+    } finally {
+      Object.assign(config.antigravity, previous);
+    }
   });
 
   it("shows the CCC model list when CCC Agent is the unbound default", async () => {
