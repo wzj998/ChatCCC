@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { extname, resolve as resolvePath } from "node:path";
 import { dirname, join } from "node:path";
 import sharp from "sharp";
+import { createAvatarUpdateQueue } from "./avatar-update-queue.ts";
 
 import {
   APP_ID,
@@ -1032,6 +1033,8 @@ async function getOrUploadAvatarKey(
   return key;
 }
 
+const applyLatestAvatar = createAvatarUpdateQueue();
+
 export async function setChatAvatar(
   token: string,
   chatId: string,
@@ -1040,22 +1043,29 @@ export async function setChatAvatar(
   usageHints: ChatAvatarUsageHints = {},
 ): Promise<void> {
   try {
-    const avatarKey = await getOrUploadAvatarKey(token, tool, status, usageHints);
-    const resp = await fetch(`${BASE_URL}/im/v1/chats/${chatId}`, {
-      method: "PUT",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
+    await applyLatestAvatar(
+      chatId,
+      () => getOrUploadAvatarKey(token, tool, status, usageHints),
+      async avatarKey => {
+        const resp = await fetch(`${BASE_URL}/im/v1/chats/${chatId}`, {
+          method: "PUT",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ avatar: avatarKey }),
+        });
+        const text = await resp.text();
+        let data: { code: number; msg?: string };
+        try { data = JSON.parse(text); } catch {
+          if (resp.ok) return;
+          throw new Error(`setChatAvatar non-JSON response (status=${resp.status}): ${text.slice(0, 200)}`);
+        }
+        if (data.code !== 0) throw new Error(`[${data.code}] ${data.msg}`);
+        console.log(`[${ts()}] [AVATAR] Applied chatId=${chatId} tool=${tool} status=${status}`);
       },
-      body: JSON.stringify({ avatar: avatarKey }),
-    });
-    const text = await resp.text();
-    let data: { code: number; msg?: string };
-    try { data = JSON.parse(text); } catch {
-      if (resp.ok) return;
-      throw new Error(`setChatAvatar non-JSON response (status=${resp.status}): ${text.slice(0, 200)}`);
-    }
-    if (data.code !== 0) throw new Error(`[${data.code}] ${data.msg}`);
+      usageHints.isCurrent,
+    );
   } catch (err) {
     console.error(`[${ts()}] [AVATAR] setChatAvatar FAIL: chatId=${chatId} tool=${tool} status=${status} ${(err as Error).message}`);
   }

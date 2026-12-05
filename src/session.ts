@@ -665,17 +665,41 @@ export function getEffectiveFastModeForTool(tool: string, sessionId?: string): b
   return config.codex.fastMode;
 }
 
+/** Snapshot a turn before async metadata/auth/quota work; never trust an old completion. */
+export function createSessionAvatarGuard(
+  chatId: string,
+  sessionId: string,
+  status: string,
+  expectedTurnCount = sessionInfoMap.get(chatId)?.turnCount,
+): () => boolean {
+  const requestedPrompt = activePrompts.get(sessionId);
+  const wasBound = getChatsForSession(sessionId).includes(chatId);
+  return () => {
+    if (wasBound && !getChatsForSession(sessionId).includes(chatId)) return false;
+    const binding = sessionInfoMap.get(chatId);
+    if (binding && binding.sessionId !== sessionId) return false;
+    if (expectedTurnCount !== undefined && binding && binding.turnCount !== expectedTurnCount) return false;
+    const current = activePrompts.get(sessionId);
+    if (status === "busy") return current !== undefined && current === requestedPrompt && !current.stopped;
+    return current === undefined;
+  };
+}
+
 async function setSessionChatAvatar(
   platform: PlatformAdapter,
   chatId: string,
   tool: string,
   status: string,
   sessionId: string,
+  expectedTurnCount?: number,
 ): Promise<void> {
+  const isCurrent = createSessionAvatarGuard(chatId, sessionId, status, expectedTurnCount);
+  if (!isCurrent()) return;
   if (tool === "antigravity") {
     let model = getEffectiveModelForTool(tool, sessionId);
     try { model = (await getAdapterForTool(tool, sessionId).getSessionInfo(sessionId))?.model || model; } catch {}
-    return platform.setChatAvatar(chatId, tool, status, { antigravityModel: model });
+    if (!isCurrent()) return;
+    return platform.setChatAvatar(chatId, tool, status, { antigravityModel: model, isCurrent });
   }
   return getEffectiveFastModeForTool(tool, sessionId)
     ? platform.setChatAvatar(chatId, tool, status, { fastMode: true })
@@ -1718,7 +1742,7 @@ export async function runAgentSession(
         if (displayCards.get(displayChatId) !== display) {
           const finalStatus = turnFinalStatus(prevState.status);
           finalizeTurnCards(sessionId, prevState.turnCount, finalStatus).catch(() => {});
-          setSessionChatAvatar(pp, displayChatId, prevState.tool, "idle", sessionId).catch(() => {});
+          setSessionChatAvatar(pp, displayChatId, prevState.tool, "idle", sessionId, prevState.turnCount).catch(() => {});
         } else {
           const nextSeq = display.sequence + 1;
           const { title: headerTitle, template: headerTemplate } = formatTerminalHeader(prevState.status, prevState.terminalError);
@@ -1740,7 +1764,7 @@ export async function runAgentSession(
           if (prevTerminalReply && stillOursAfterUpdate && !isFinalReplySentForTurn(prevState)) {
             await sendFinalReplyTextOnce(pp, displayChatId, sessionId, prevState.turnCount, prevTerminalReply);
           }
-          setSessionChatAvatar(pp, displayChatId, prevState.tool, "idle", sessionId).catch(() => {});
+          setSessionChatAvatar(pp, displayChatId, prevState.tool, "idle", sessionId, prevState.turnCount).catch(() => {});
         }
       } else if (pp && prevTerminalReply && !isFinalReplySentForTurn(prevState)) {
         // 无 display 记录但上一轮有 finalReply（极快轮次），至少发送
@@ -2178,7 +2202,7 @@ export async function runAgentSession(
       const active1 = getLastActiveChat(sessionId) ?? finalizationChatIds[0];
       if (active1) {
         await platform.sendText(active1, "会话已停止。").catch(() => {});
-        setSessionChatAvatar(platform, active1, tool, "idle", sessionId).catch(() => {});
+        setSessionChatAvatar(platform, active1, tool, "idle", sessionId, nextTurnCount).catch(() => {});
       }
       console.log(`[${ts()}] Session ${sessionId} stopped (content chunks: ${state.chunkCount})`);
       if (tid) logTrace(tid, "SESSION_END", { sessionId, outcome: "stopped", chunks: state.chunkCount });
@@ -2208,7 +2232,7 @@ export async function runAgentSession(
             formatAutoEndedReply(finalReplyToWrite),
           );
         }
-        setSessionChatAvatar(pp, activeAutoEnded, tool, "idle", sessionId).catch(() => {});
+        setSessionChatAvatar(pp, activeAutoEnded, tool, "idle", sessionId, nextTurnCount).catch(() => {});
 
         if (wasAutoRecovery) {
           // 这是紧接第一次停滞而启动的恢复轮；再次发生相同停滞即终止
@@ -2243,7 +2267,7 @@ export async function runAgentSession(
         });
       }
       const activeErr = getLastActiveChat(sessionId) ?? finalizationChatIds[0];
-      if (activeErr) setSessionChatAvatar(platform, activeErr, tool, "idle", sessionId).catch(() => {});
+      if (activeErr) setSessionChatAvatar(platform, activeErr, tool, "idle", sessionId, nextTurnCount).catch(() => {});
       console.log(`[${ts()}] Session ${sessionId} process exited unexpectedly (content chunks: ${state.chunkCount})`);
       if (tid) logTrace(tid, "SESSION_END", { sessionId, outcome: "process_missing", chunks: state.chunkCount });
     } else if (streamErrored || wasResourceStuck) {
@@ -2276,7 +2300,7 @@ export async function runAgentSession(
             formatTerminalErrorNotice(terminalError, finalReplyToWrite),
           );
         }
-        setSessionChatAvatar(pp, activeErr, tool, "idle", sessionId).catch(() => {});
+        setSessionChatAvatar(pp, activeErr, tool, "idle", sessionId, nextTurnCount).catch(() => {});
       }
       const errorOutcome = wasResourceStuck ? "resource_stuck" : "stream_error";
       console.error(
@@ -2312,7 +2336,7 @@ export async function runAgentSession(
           const pp = platformForChat(active2) ?? platform;
           await sendFinalReplyTextOnce(pp, active2, sessionId, nextTurnCount, finalReply);
         }
-        setSessionChatAvatar(platform, active2, tool, "idle", sessionId).catch(() => {});
+        setSessionChatAvatar(platform, active2, tool, "idle", sessionId, nextTurnCount).catch(() => {});
       }
       console.log(`[${ts()}] Session ${sessionId} stream complete (content chunks: ${state.chunkCount})`);
       if (tid) logTrace(tid, "SESSION_END", { sessionId, chunks: state.chunkCount, finalTextLen: finalReply.length });
@@ -2576,7 +2600,7 @@ export function startUnifiedDisplayLoop(): void {
               finalizeTurnCards(sessionId, state.turnCount, finalSt).catch(() => {});
               displayCards.delete(chatId);
             }
-            setSessionChatAvatar(p, chatId, state.tool, "idle", sessionId).catch(() => {});
+            setSessionChatAvatar(p, chatId, state.tool, "idle", sessionId, state.turnCount).catch(() => {});
             console.log(`[${ts()}] [DISPLAY] unified loop deleted display for ${chatId} (terminal: ${state.status})`);
           } else {
             // running: 创建或更新展示
