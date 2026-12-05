@@ -38,6 +38,19 @@ describe("ChatCCC startup lifecycle", () => {
     });
   });
 
+  it("clears stale crash-recovery env markers on normal internal restarts", () => {
+    const env = createInternalRestartEnv({
+      PATH: "test-path",
+      CHATCCC_CRASH_RECOVERY: "1",
+      CHATCCC_CRASH_PREVIOUS_PID: "23732",
+      CHATCCC_CRASH_RECOVERY_COUNT: "2",
+    }, 4321);
+    expect(env.CHATCCC_CRASH_RECOVERY).toBeUndefined();
+    expect(env.CHATCCC_CRASH_PREVIOUS_PID).toBeUndefined();
+    expect(env.CHATCCC_CRASH_RECOVERY_COUNT).toBeUndefined();
+    expect(env[INTERNAL_RESTART_ENV_VAR]).toBe("1");
+  });
+
   it("announces readiness over IPC only for an internal restart", async () => {
     const send = vi.fn((_message: unknown, callback: (error: Error | null) => void) => {
       callback(null);

@@ -156,6 +156,9 @@ function launchRuntime(job, status, errorMessage) {
     [RESTART_PARENT_PID_ENV]: String(process.pid),
     [UPDATE_RESULT_ENV]: status,
   };
+  delete env.CHATCCC_CRASH_RECOVERY;
+  delete env.CHATCCC_CRASH_PREVIOUS_PID;
+  delete env.CHATCCC_CRASH_RECOVERY_COUNT;
   if (errorMessage) env[UPDATE_ERROR_ENV] = errorMessage.slice(0, 2_000);
   const child = spawn(job.runtimeCommand, [job.runtimeEntry], {
     cwd: job.restartCwd,

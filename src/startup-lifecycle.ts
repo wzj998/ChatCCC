@@ -189,11 +189,15 @@ export function createInternalRestartEnv(
   inherited: Environment = process.env,
   parentPid: number = process.pid,
 ): NodeJS.ProcessEnv {
-  return {
+  const next: NodeJS.ProcessEnv = {
     ...inherited,
     [INTERNAL_RESTART_ENV_VAR]: "1",
     [INTERNAL_RESTART_PARENT_PID_ENV_VAR]: String(parentPid),
   };
+  delete next.CHATCCC_CRASH_RECOVERY;
+  delete next.CHATCCC_CRASH_PREVIOUS_PID;
+  delete next.CHATCCC_CRASH_RECOVERY_COUNT;
+  return next;
 }
 
 type RestartIpcSend = (

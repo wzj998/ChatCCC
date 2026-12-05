@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { spawn, execSync } from "node:child_process";
 import { CHATCCC_PACKAGE_ROOT } from "./package-root.ts";
 import { exitWithStartupTrace } from "./shared.ts";
+import { recordShutdownIntent } from "./crash-guardian.ts";
 import { resolveChatCccRuntimeSpawnSpec } from "./runtime-entry.ts";
 import { handleAgentTeamRequest } from "./agent-team/http/board-routes.ts";
 import { AGENT_TEAM_PAGE_HTML } from "./agent-team/web/agent-team-page.ts";
@@ -306,6 +307,7 @@ function scheduleRestart(): void {
 function stopService(): { ok: boolean; error?: string } {
   const pid = getServicePid();
   if (!pid) return { ok: false, error: "No PID file found" };
+  recordShutdownIntent(pid, "web_stop");
   try {
     if (process.platform === "win32") {
       execSync(`taskkill /PID ${pid} /F /T`, { stdio: "pipe", windowsHide: true });

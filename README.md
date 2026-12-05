@@ -497,6 +497,8 @@ Codex 使用原生 Goal。Cursor、DeepCCC、DSH 的目标由 ChatCCC 保存，�
 
 ChatCCC 的普通内部重启使用跨平台父子进程握手：替代进程完成启动预检后通知父进程退出，再等待旧监听端口实际释放并接管 PID；替代进程未就绪或握手超时时，父进程会保留并继续服务。自更新则先把仅依赖 Node.js 的更新器复制到 `~/.chatccc/update/`，确认更新器就绪后退出旧进程，再由安装目录外的更新器执行 npm 安装并启动新版，从而避免 Windows 因运行中进程或原生模块占用全局包目录而报 `EBUSY`。更新失败时会尝试恢复并重启原版本，详细记录写入 `~/.chatccc/logs/update-watcher.log`。
 
+服务就绪后，ChatCCC 会将独立的轻量崩溃守护脚本复制到 `~/.chatccc/guardian/` 并在包目录外常驻监控当前 PID（不阻塞 Windows 自更新目录替换）。当进程因原生层崩溃（例如 Windows + Node.js 24 偶发的 `0xc0000409 / __fastfail`、OOM 或未捕获致命异常）意外终止时，守护进程会在确认非主动退出（`SIGINT`/`SIGTERM`/`/restart`/`/update`/Web UI 停止）且无新实例接管后自动退避拉起新进程，并在 5 分钟内最多自动恢复 5 次以防无限重启风暴；恢复记录写入 `~/.chatccc/logs/crash-guardian.log` 与 `startup-trace.log`。如需禁用守护，可设置环境变量 `CHATCCC_DISABLE_CRASH_GUARDIAN=1`。若 Windows + Node.js 24 环境反复触发原生闪退，建议切换到 Node 22 LTS。
+
 Codex 和 Cursor 在 Linux/macOS 下使用独立进程组。停止时先显示“正在停止”，待进程组内后代退出后再显示“已停止”；仅外层 shell 退出不算清理完成。重复停止请求合并处理，清理失败会保留会话进程占用保护并报告“Agent 停止未完成”，后续请求必须先完成清理才能启动新 Agent。Windows 继续使用 `taskkill /T /F`，命令失败或超时不会当作成功。
 
 飞书接收长连接启用 15 秒握手超时和 30 秒心跳应答超时；首次启动最多等待 45 秒真实连接确认后才提示就绪。运行期间连接持续异常 90 秒时，会关闭并重新建立接收连接，保留会话、消息去重和正在执行的任务。没有用户消息不会触发重连。连接状态与恢复记录写入运行日志和 `startup-trace.log`（`FEISHU-CONNECTION` / `feishu-connection`）。卡片更新遇到网络失败或序号冲突时不会当成送达成功，错误通知保留文本兜底；TLS 断线会明确显示为网络连接失败，已中断的 Agent 任务不会因此自动重放。
