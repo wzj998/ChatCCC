@@ -526,3 +526,7 @@ TypeScript（发布前编译为 JavaScript，tsx 仅用于开发）/ Node.js >= 
 - 图标来源与标识说明见 `images/avatars/brand-sources/GEMINI.md`。可用 `npx tsx scripts/generate-agent-badges.ts antigravity` 和 `npx tsx scripts/generate-avatar-combinations.ts antigravity` 重建。
 
 - Antigravity 头像的外圈表示 5 小时剩余额度，电池表示每周剩余额度；按会话模型选择 Gemini 或 Claude/GPT 额度组。原生额度查询在头像刷新间共享 60 秒缓存与在途请求，`/usage` 主动查询后立即复用结果刷新头像；缺失窗口不绘制、真实 0% 正常显示，查询失败保留角标，不伪造余额。头像沿用整数百分比显示。
+
+### 头像状态并发保护
+
+同一群聊的头像远端写入按顺序完成；准备阶段采用最新请求优先，旧的慢额度查询不会挡住新“工作中”头像，也不会在稍后覆盖新状态。Antigravity 头像在异步模型信息、额度查询和上传之后重新校验会话、轮次与活跃任务；上一轮完成的空闲头像不能覆盖下一轮忙碌头像。失败不会锁死后续更新，不同群聊互不阻塞。定时额度刷新仍为五分钟，不替代任务开始／结束时的即时头像更新。

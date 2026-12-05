@@ -145,6 +145,7 @@ import {
   clearSessionEffortOverride,
   getEffectiveEffortForTool,
   getEffectiveFastModeForTool,
+  createSessionAvatarGuard,
   setSessionFastModeOverride,
   RESPONSE_STALL_RECOVERY_PROMPT,
   RESPONSE_STALL_RECOVERY_EXHAUSTED_NOTICE,
@@ -1045,7 +1046,7 @@ describe("runAgentSession periodic avatar refresh", () => {
       finishPrompt?.();
       await runPromise;
       if (tool === "antigravity") {
-        expect(platform.setChatAvatar).toHaveBeenCalledWith(chatId, tool, "busy", { antigravityModel: "gemini-4-neon-high" });
+        expect(platform.setChatAvatar).toHaveBeenCalledWith(chatId, tool, "busy", expect.objectContaining({ antigravityModel: "gemini-4-neon-high", isCurrent: expect.any(Function) }));
       }
       const callsAfterCompletion = vi.mocked(platform.setChatAvatar).mock.calls.length;
 
@@ -2453,6 +2454,48 @@ describe("rebuildBindingsFromRegistry", () => {
     // 同一 sessionId 被两个 chatId 共享时,两个都应在映射中
     bindChatToSession("sid-X", "chat-A"); // 验证幂等(再次调用不会出错)
     expect(true).toBe(true); // 真正的断言由 sessionChatsMap 通过 pickDisplayChat 等间接验证
+  });
+});
+
+describe("Avatar session and turn guards", () => {
+  beforeEach(() => { resetBindingState(); sessionInfoMap.clear(); });
+  afterEach(() => { resetBindingState(); sessionInfoMap.clear(); });
+  it("invalidates old idle once a new turn starts", () => {
+    mockSessionInfo("guard-chat", { sessionId: "guard-session", turnCount: 1 });
+    const guard = createSessionAvatarGuard("guard-chat", "guard-session", "idle", 1);
+    expect(guard()).toBe(true);
+    mockSessionInfo("guard-chat", { sessionId: "guard-session", turnCount: 2 });
+    expect(guard()).toBe(false);
+    // Even after the new turn finishes, the old turn's completion remains obsolete.
+    activePrompts.clear(); expect(guard()).toBe(false);
+  });
+  it("never lets idle overwrite a running session", () => {
+    mockSessionInfo("guard-chat", { sessionId: "guard-session" });
+    activePrompts.set("guard-session", { controller: new AbortController(), stopped: false, startTime: 1 });
+    expect(createSessionAvatarGuard("guard-chat", "guard-session", "idle")()).toBe(false);
+  });
+  it("busy must belong to the same active prompt and not be stopped", () => {
+    mockSessionInfo("guard-chat", { sessionId: "guard-session" });
+    const prompt = { controller: new AbortController(), stopped: false, startTime: 1 };
+    activePrompts.set("guard-session", prompt);
+    const guard = createSessionAvatarGuard("guard-chat", "guard-session", "busy");
+    expect(guard()).toBe(true);
+    prompt.stopped = true; expect(guard()).toBe(false);
+    activePrompts.set("guard-session", { controller: new AbortController(), stopped: false, startTime: 2 });
+    expect(guard()).toBe(false);
+  });
+  it("invalidates writes after the chat switches to a different session", () => {
+    mockSessionInfo("guard-chat", { sessionId: "old-session" });
+    const guard = createSessionAvatarGuard("guard-chat", "old-session", "idle");
+    mockSessionInfo("guard-chat", { sessionId: "new-session" });
+    expect(guard()).toBe(false);
+  });
+  it("invalidates writes after a chat is unbound", () => {
+    mockSessionInfo("guard-chat", { sessionId: "old-session" });
+    bindChatToSession("old-session", "guard-chat");
+    const guard = createSessionAvatarGuard("guard-chat", "old-session", "idle");
+    expect(guard()).toBe(true);
+    unbindChatFromSession("old-session", "guard-chat"); expect(guard()).toBe(false);
   });
 });
 

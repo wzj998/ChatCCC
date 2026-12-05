@@ -15,6 +15,8 @@ export interface ChatAvatarUsageHints {
   fastMode?: boolean;
   antigravityUsage?: AntigravityUsageSummary | null;
   antigravityModel?: string;
+  /** In-process lifetime guard; rechecked before an avatar is applied. */
+  isCurrent?: () => boolean;
 }
 
 export interface PlatformAdapter {

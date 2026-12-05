@@ -83,6 +83,7 @@ import {
   getEffectiveModelForTool,
   getEffectiveEffortForTool,
   getEffectiveFastModeForTool,
+  createSessionAvatarGuard,
   setSessionFastModeOverride,
   stopSession,
   loadSessionRegistryForBinding,
@@ -456,11 +457,14 @@ async function setChatAvatarForSession(
   usageHints?: ChatAvatarUsageHints,
 ): Promise<void> {
   if (tool === "antigravity") {
+    const isCurrent = sessionId ? createSessionAvatarGuard(chatId, sessionId, status) : undefined;
+    if (isCurrent?.() === false) return;
     let model = getEffectiveModelForTool(tool, sessionId);
     if (sessionId) {
       try { model = (await getAdapterForTool(tool, sessionId).getSessionInfo(sessionId))?.model || model; } catch {}
     }
-    return platform.setChatAvatar(chatId, tool, status, { ...usageHints, antigravityModel: model });
+    if (isCurrent?.() === false) return;
+    return platform.setChatAvatar(chatId, tool, status, { ...usageHints, antigravityModel: model, isCurrent });
   }
   const fastMode = getEffectiveFastModeForTool(tool, sessionId);
   if (!usageHints && !fastMode) return platform.setChatAvatar(chatId, tool, status);

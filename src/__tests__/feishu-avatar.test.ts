@@ -867,3 +867,81 @@ describe("Cursor avatar usage battery", () => {
     }
   });
 });
+
+describe("Avatar latest-state ordering", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals(); vi.resetModules();
+    for (const m of ["node:os", "../config.ts", "../cursor-usage.ts", "../antigravity-usage.ts"]) vi.doUnmock(m);
+  });
+  async function fixture() {
+    const home = await mkdtemp(join(tmpdir(), "avatar-order-home-"));
+    const data = await mkdtemp(join(tmpdir(), "avatar-order-data-"));
+    const applied: string[] = [];
+    const pending: { busy?: () => void } = {};
+    let holdBusy = false;
+    vi.stubGlobal("fetch", vi.fn(async (url: string|URL|Request, init?: RequestInit) => {
+      const target = String(url);
+      if (target.endsWith("/im/v1/images")) {
+        const name = ((init!.body as FormData).get("image") as File).name;
+        return new Response(JSON.stringify({code:0,data:{image_key: name.includes("_busy") ? "busy" : "idle"}}));
+      }
+      if (target.includes("/im/v1/chats/")) {
+        const state = JSON.parse(String(init!.body)).avatar;
+        if (holdBusy && state === "busy" && target.endsWith("/chat_1")) {
+          await new Promise<void>(resolve => { pending.busy = resolve; });
+        }
+        applied.push(target.split("/").at(-1) + ":" + state);
+        return new Response(JSON.stringify({code:0}));
+      }
+      throw new Error("unexpected network request");
+    }));
+    const api = await loadFeishuApiWithHome(home, data);
+    const quota = await import("../antigravity-usage.ts");
+    return { ...api, quota, applied, pending, holdBusy: () => { holdBusy = true; },
+      clean: async () => { await rm(home,{recursive:true,force:true}); await rm(data,{recursive:true,force:true}); } };
+  }
+  it("drops an old idle render that finishes after newer busy", async () => {
+    const f = await fixture();
+    let release!: (v: any) => void;
+    vi.mocked(f.quota.getCachedAntigravityUsageSummary).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    try {
+      const idle = f.setChatAvatar("t","chat_1","antigravity","idle",{antigravityModel:"gemini-4-neon-high"});
+      await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+      await f.setChatAvatar("t","chat_1","antigravity","busy",{antigravityUsage:null});
+      release({queriedAt:1,groups:[]}); await idle;
+      expect(f.applied).toEqual(["chat_1:busy"]);
+    } finally { await f.clean(); }
+  });
+  it("serializes PUT completion so an old in-flight request cannot finish last", async () => {
+    const f = await fixture(); f.holdBusy();
+    try {
+      const busy = f.setChatAvatar("t","chat_1","antigravity","busy",{antigravityUsage:null});
+      await vi.waitFor(() => expect(f.pending.busy).toBeTypeOf("function"));
+      const idle = f.setChatAvatar("t","chat_1","antigravity","idle",{antigravityUsage:null});
+      // A separate chat must not wait on chat_1's network request.
+      await f.setChatAvatar("t","chat_2","antigravity","idle",{antigravityUsage:null});
+      expect(f.applied).toEqual(["chat_2:idle"]);
+      f.pending.busy!(); await Promise.all([busy,idle]);
+      expect(f.applied).toEqual(["chat_2:idle","chat_1:busy","chat_1:idle"]);
+    } finally { f.pending.busy?.(); await f.clean(); }
+  });
+  it("rechecks turn validity after quota lookup, not only on entry", async () => {
+    const f=await fixture(); let valid=true; let release!: (v:any)=>void;
+    vi.mocked(f.quota.getCachedAntigravityUsageSummary).mockImplementationOnce(()=>new Promise(resolve=>{release=resolve;}));
+    try {
+      const idle=f.setChatAvatar("t","chat_1","antigravity","idle",{antigravityModel:"gemini-4-neon-high", isCurrent:()=>valid});
+      await vi.waitFor(()=>expect(release).toBeTypeOf("function"));
+      valid=false;release({queriedAt:1,groups:[]});await idle;
+      expect(f.applied).toEqual([]);
+    } finally { await f.clean(); }
+  });
+  it("does not fetch quotas or upload for an already-stale session", async () => {
+    const f=await fixture();
+    try {
+      await f.setChatAvatar("t","chat_1","antigravity","idle",{isCurrent:()=>false});
+      expect(f.applied).toEqual([]);
+      expect(f.quota.getCachedAntigravityUsageSummary).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+    } finally { await f.clean(); }
+  });
+});
