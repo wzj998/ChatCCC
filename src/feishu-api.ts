@@ -4,6 +4,7 @@ import { extname, resolve as resolvePath } from "node:path";
 import { dirname, join } from "node:path";
 import sharp from "sharp";
 import { createAvatarUpdateQueue } from "./avatar-update-queue.ts";
+import { buildRestartCardGreeting, readCrashRecoveryContext } from "./crash-guardian.ts";
 
 import {
   APP_ID,
@@ -1623,7 +1624,7 @@ export async function sendRestartCard(token: string): Promise<void> {
     console.log(`[${ts()}] [RESTART] Latest active chat: ${latestChatId} (mtime=${new Date(latestTime).toISOString()})`);
 
     const restartCard = buildHelpCard("", {
-      greeting: "Bot 已启动完成，可以继续使用。",
+      greeting: buildRestartCardGreeting(readCrashRecoveryContext()),
       defaultToolLabel: toolDisplayName(resolveDefaultAgentTool()),
     });
     await fetch(`${BASE_URL}/im/v1/messages?receive_id_type=chat_id`, {

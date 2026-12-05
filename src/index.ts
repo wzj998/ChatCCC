@@ -39,6 +39,13 @@ import {
   openWebUiInDefaultBrowser,
   shouldAutoOpenWebUi,
 } from "./startup-lifecycle.ts";
+import {
+  checkNodeRuntimeAdvisory,
+  readCrashRecoveryContext,
+  shouldEnableCrashGuardian,
+  spawnCrashGuardian,
+  waitForCrashGuardianReady,
+} from "./crash-guardian.ts";
 import { buildPlatformStartupPlan } from "./platform-startup.ts";
 import { makeTraceId, logTrace } from "./trace.ts";
 import {
@@ -54,6 +61,7 @@ import {
   LOCAL_RELAY_URL,
   PID_FILE,
   PROJECT_ROOT,
+  USER_DATA_DIR,
   USE_LOCAL,
   USE_SIMULATE,
   appendChatLog,
@@ -749,12 +757,24 @@ async function main(): Promise<void> {
   const autoOpenWebUi = shouldAutoOpenWebUi({
     openOnStart: config.webUi.openOnStart,
   });
+  const crashRecovery = readCrashRecoveryContext();
   appendStartupTrace("main: entered", {
     argv: process.argv.join(" ").slice(0, 400),
     CHATCCC_PORT,
     PROJECT_ROOT,
     autoOpenWebUi,
+    nodeVersion: process.version,
+    platform: process.platform,
+    arch: process.arch,
+    ...(crashRecovery.recovered ? { crashRecovery } : {}),
   });
+  if (crashRecovery.recovered) {
+    console.warn(
+      `[${ts()}] [CRASH-RECOVERY] ChatCCC 已由崩溃守护自动重启恢复` +
+      `${crashRecovery.previousPid ? `（原 PID ${crashRecovery.previousPid}）` : ""}` +
+      `${crashRecovery.recoveryCount ? `（近期第 ${crashRecovery.recoveryCount} 次）` : ""}`,
+    );
+  }
 
   // ChatCCC 是常驻服务，不能把“当前刚好有没有 Agent session”当作进程生命周期。
   // referenced timer 明确锚定服务进程；HTTP Server 接入后还会定期 ref/健康检查。
@@ -900,6 +920,15 @@ async function main(): Promise<void> {
   console.log(`[启动 2/7] 环境与凭证检查`);
   reportEnvironmentVariableReadout();
   reportCodexVersionCheck();
+  const nodeAdvisory = checkNodeRuntimeAdvisory();
+  if (nodeAdvisory) {
+    console.warn(`  [警告] [运行时] ${nodeAdvisory}`);
+    appendStartupTrace("runtime: node advisory", {
+      nodeVersion: process.version,
+      platform: process.platform,
+    });
+  }
+  console.log(`  运行环境: Node.js ${process.version} (${process.platform}/${process.arch})`);
   console.log(`  工作目录: ${process.cwd()}`);
   console.log(`  包根目录: ${PROJECT_ROOT}`);
 
@@ -977,6 +1006,35 @@ async function main(): Promise<void> {
   // 平台鉴权/长连接启动可能耗时；此时也必须允许 Ctrl+C / SIGTERM 正常退出，
   // 不能只留下更早安装的信号日志 listener 把默认退出行为吞掉。
   installShutdownHandlers(httpServer, serviceLifecycle);
+
+  // HTTP Server 已监听且优雅退出处理就绪后，启动独立崩溃守护进程，
+  // 用于兜底原生层 __fastfail / SIGSEGV / 未捕获致命异常等进程突然退出场景。
+  if (shouldEnableCrashGuardian({ simulate: USE_SIMULATE })) {
+    try {
+      const guardian = spawnCrashGuardian({
+        projectRoot: PROJECT_ROOT,
+        userDataDir: USER_DATA_DIR,
+        pidFile: PID_FILE,
+        trace: appendStartupTrace,
+      });
+      if (guardian) {
+        guardian.child.unref();
+        void waitForCrashGuardianReady(guardian.child, {
+          expectedTargetPid: process.pid,
+          expectedGuardianId: guardian.guardianId,
+          trace: appendStartupTrace,
+        }).then((ready) => {
+          if (ready) {
+            console.log(`[守护] 崩溃自动重启守护已就绪（guardian PID ${guardian.child.pid ?? "?"}）`);
+          }
+        });
+      }
+    } catch (err) {
+      appendStartupTrace("crash-guardian: spawn failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
 
   // 必须等 HTTP server 真正监听后再发起打开请求，避免浏览器先到一步看到
   // ERR_CONNECTION_REFUSED。Chrome CDP 守护仍保持自己原有的独立行为。

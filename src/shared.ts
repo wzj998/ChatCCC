@@ -16,6 +16,7 @@ import { inspect } from "node:util";
 import { WebSocketServer, WebSocket } from "ws";
 
 import { printServiceDidNotStart } from "./exit-banner.ts";
+import { recordShutdownIntent } from "./crash-guardian.ts";
 
 /** 与 config.LOG_DIR 一致（避免 shared 依赖 config 造成循环引用） */
 const BANNER_LOG_DIR = join(homedir(), ".chatccc", "logs");
@@ -36,6 +37,9 @@ export function appendRotatingTrace(path: string, line: string, maxBytes: number
 }
 
 export function exitWithStartupTrace(code: number, reason: string): never {
+  if (code === 0) {
+    recordShutdownIntent(process.pid, reason);
+  }
   appendStartupTrace("process exit requested", { code, reason });
   process.exit(code);
 }
@@ -252,6 +256,9 @@ export function ensureSingleInstance(pidFile: string): void {
       if (!Number.isNaN(oldPidNum) && ancestors.has(oldPidNum)) {
         appendStartupTrace("ensureSingleInstance: skip killing pid from file (in ancestor chain)", { oldPid });
       } else {
+        if (!Number.isNaN(oldPidNum)) {
+          recordShutdownIntent(oldPidNum, "replaced_by_new_instance");
+        }
         console.log(`[INSTANCE] Killing old PID from file: ${oldPid}...`);
         appendStartupTrace("ensureSingleInstance: killing pid from file", { oldPid });
         killByPid(oldPid);

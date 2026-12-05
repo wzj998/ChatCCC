@@ -129,6 +129,7 @@ import {
   spawnSelfUpdateHelper,
   waitForSelfUpdateHelperReady,
 } from "./self-update.ts";
+import { CRASH_RECOVERY_ENV_VAR } from "./crash-guardian.ts";
 import { engineManager } from "./engines/engine-specs.ts";
 import {
   beginSafeMaintenanceTrackedWork,
@@ -1139,8 +1140,11 @@ export function configureSafeMaintenanceRuntime(platforms: PlatformAdapter[]): v
 
 export function recoverSafeMaintenanceAfterStartup(): Promise<void> {
   const updateResult = process.env[SELF_UPDATE_RESULT_ENV_VAR];
+  const isPlannedInternalRestart =
+    process.env[INTERNAL_RESTART_ENV_VAR] === "1"
+    && process.env[CRASH_RECOVERY_ENV_VAR] !== "1";
   return safeMaintenanceCoordinator.recoverAfterStartup(
-    process.env[INTERNAL_RESTART_ENV_VAR] === "1",
+    isPlannedInternalRestart,
     updateResult === "failed"
       ? {
           succeeded: false,
