@@ -1765,6 +1765,30 @@ describe("runAgentSession response stall watchdog", () => {
     setQueueConsumer(() => {});
   });
 
+  it.each([true,false])("does not layer ChatCCC recovery over a native Anti goal (explicit=%s)", async explicit => {
+    const sid="sid-native-goal-stall",chat="chat-native-goal-stall",platform=mockPlatform("feishu");
+    setSessionPlatform(platform);bindChatToSession(sid,chat);recordLastActiveChat(sid,chat);
+    _setResponseStallTimeoutForTest(100);_setResponseStallCheckIntervalForTest(10);
+    const prompt=vi.fn(async function* (_id: string,_text: string,_cwd: string,signal?: AbortSignal,options?: ToolPromptOptions){
+      if(!explicit)options?.onNativeGoalMode?.();
+      yield {type:"assistant" as const,blocks:[{type:"agent_status" as const,status:"responding" as const}]};
+      await new Promise<void>(resolve=>signal?.addEventListener("abort",()=>resolve(),{once:true}));
+    });
+    _setAdapterForToolForTest("antigravity",{
+      displayName:"Anti",sessionDescPrefix:"Antigravity Session:",
+      createSession:async()=>({sessionId:sid}),getSessionInfo:async()=>({sessionId:sid,cwd:"/tmp"}),
+      closeSession:async()=>{},prompt,
+    });
+    const run=runAgentSession(sid,"goal task",platform,chat,Date.now(),"antigravity",undefined,
+      explicit?{nativeGoal:{action:"start",objective:"goal task"}}:{});
+    await vi.waitFor(()=>expect(activePrompts.get(sid)?.responseProgress).toBeDefined());
+    const progress=activePrompts.get(sid)!.responseProgress!;
+    await vi.advanceTimersByTimeAsync(progress.unchangedSince+111-Date.now());
+    expect(await run).toBe("auto_ended");
+    await vi.advanceTimersByTimeAsync(1000);expect(prompt).toHaveBeenCalledTimes(1);
+    expect(isSessionRunning(sid)).toBe(false);
+  });
+
   it("does not auto-recover a second consecutive response stall", async () => {
     vi.setSystemTime(0);
     _setResponseStallTimeoutForTest(100);

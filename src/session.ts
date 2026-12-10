@@ -1546,6 +1546,7 @@ interface RunAgentSessionOptions {
   /** Managed Goal owns continuation and stops on an uncertain turn outcome. */
   managedGoal?: boolean;
   codexGoal?: CodexGoalStart;
+  nativeGoal?: import("./antigravity-goal.ts").AntigravityGoalAction;
   /**
    * 标记本轮是 response-stall 后的唯一一次内部续跑。若本轮再次因相同原因
    * 停滞，不再递归创建第三轮，避免服务异常期间无限消耗 token。
@@ -1569,6 +1570,7 @@ export async function runAgentSession(
   options: RunAgentSessionOptions = {},
 ): Promise<SessionRunOutcome> {
   const tid = traceId ?? "";
+  let nativeGoalTurn = tool === "antigravity" && options.nativeGoal !== undefined;
 
   // runAgentSession 是飞书用户消息、队列消息与内部自动恢复共同使用的唯一
   // prompt 执行入口。即使冷启动后的历史群只靠群描述解析出 sessionId、registry
@@ -1883,7 +1885,7 @@ export async function runAgentSession(
       // 预约先于 abort/收尾建立，isSessionRunning 会在整个交接窗口保持 true，
       // 因此恰好到达的用户消息只能排队，绝不可能抢在恢复 prompt 前。
       // 若当前已经是恢复轮，则不再预约第三轮。
-      if (!current.autoRecovery && !options.managedGoal) {
+      if (!current.autoRecovery && !options.managedGoal && !nativeGoalTurn) {
         reserveAutoRecovery(sessionId);
       }
       current.autoEnded = true;
@@ -1949,6 +1951,8 @@ export async function runAgentSession(
     const injectionState: { lastShifted: QueuedMessage | null } = { lastShifted: null };
     for await (const unifiedMsg of adapter.prompt(sessionId, userTextWithCapabilities, cwd, controller.signal, {
       ...(tool === "codex" && options.codexGoal ? { codexGoal: options.codexGoal } : {}),
+      ...(tool === "antigravity" && options.nativeGoal ? { nativeGoal: options.nativeGoal } : {}),
+      ...(tool === "antigravity" ? { onNativeGoalMode: () => { nativeGoalTurn = true; } } : {}),
       onProcessStart: (processInfo) => {
         startPromptProcessMonitor(sessionId, processInfo);
         if (processInfo.pid !== undefined) registerProcess(processInfo.pid, sessionId);

@@ -161,6 +161,10 @@ export type CodexGoalStart = { action: "set"; objective: string } | { action: "r
 
 export interface ToolPromptOptions {
   codexGoal?: CodexGoalStart;
+  /** Antigravity native /goal; never the managed multi-turn loop. */
+  nativeGoal?: import("../antigravity-goal.ts").AntigravityGoalAction;
+  /** Native Goal owns continuation, including resumed ordinary turns. */
+  onNativeGoalMode?: () => void;
   /** Called once a CLI-backed prompt process has been spawned. */
   onProcessStart?: (info: ToolProcessInfo) => void;
   /** Called when the adapter leaves the prompt process scope normally or by abort. */

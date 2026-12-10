@@ -13,6 +13,7 @@ import { homedir } from "node:os";
 import { config as deepCccConfig } from "../deepccc-agent/src/config.ts";
 import { withGitCoAuthor } from "../deepccc-agent/src/file-tools.ts";
 import { createCodexAdapter, parseCodexGoalCommand } from "./adapters/codex-adapter.ts";
+import { antigravityGoals, ANTIGRAVITY_CANCEL_GOAL, describeAntigravityGoal } from "./antigravity-goal.ts";
 import { createManagedGoalRunner, isManagedGoalTool } from "./managed-goal.ts";
 import { getAntigravityUsageSummary, formatAntigravityUsage } from "./antigravity-usage.ts";
 import { readStreamState } from "./stream-state.ts";
@@ -1981,6 +1982,37 @@ async function handleCommandInternal(
 
   if (sessionId && descriptionTool && toolLabel) {
     if (codexGoalCommand) {
+      if (descriptionTool === "antigravity") {
+        const send = (message: string) => platform.sendText(chatId, message).catch(() => {});
+        try {
+          const action = codexGoalCommand.action;
+          if (action === "get") {
+            await send(describeAntigravityGoal(antigravityGoals.read(sessionId), isSessionRunning(sessionId)));
+          } else if (action === "pause" || action === "resume") {
+            await send("ChatCCC 尚未映射 Anti 原生 Goal 的暂停／恢复控制。用 /goal <目标> 明确重新启动；/goal clear 请求取消；/stop 立即中断本轮，但不等于原生目标已取消。");
+          } else if (action === "clear") {
+            const goal = antigravityGoals.read(sessionId);
+            if (!goal) { await send(describeAntigravityGoal(null, isSessionRunning(sessionId))); return; }
+            if (goal.status === "complete" || goal.status === "cancelled") {
+              antigravityGoals.clearEnded(sessionId); await send("已清除本地已结束的 Antigravity Goal 记录。");
+            } else if (isSessionRunning(sessionId)) {
+              if (!pushInjection(sessionId, { text: ANTIGRAVITY_CANCEL_GOAL, chatId, openId, msgTimestamp, chatType, traceId: tid })) {
+                await send("取消队列已满，未标记已取消。可用 /stop 立即中断本轮。"); return;
+              }
+              antigravityGoals.requestCancel(sessionId);
+              await send("原生 Goal 取消请求已排队；收到原生取消标记后才显示 cancelled。/stop 可立即中断本轮。");
+            } else {
+              await runAgentSession(sessionId, ANTIGRAVITY_CANCEL_GOAL, platform, chatId, msgTimestamp, descriptionTool, tid, { initiatorOpenId: openId, nativeGoal: { action: "cancel" } });
+            }
+          } else if (isSessionRunning(sessionId)) {
+            await send("当前 Anti 会话正在执行。请先等待本轮结束，或 /stop 后再设置新目标。");
+          } else if (codexGoalCommand.action === "set") {
+            if (!codexGoalCommand.objective.trim() || Array.from(codexGoalCommand.objective).length > 4000) throw new Error("目标需要 1 至 4000 个字符。");
+            await runAgentSession(sessionId, text, platform, chatId, msgTimestamp, descriptionTool, tid, { initiatorOpenId: openId, nativeGoal: { action: "start", objective: codexGoalCommand.objective } });
+          }
+        } catch { await send("Antigravity 原生 Goal 操作失败；未确认完成或取消，请检查 CLI 与本机状态。"); }
+        return;
+      }
       if (isManagedGoalTool(descriptionTool)) {
         const id = sessionId;
         const tool = descriptionTool;
@@ -2017,7 +2049,7 @@ async function handleCommandInternal(
         return;
       }
       if (descriptionTool !== "codex") {
-        await platform.sendText(chatId, "/goal 支持 Codex、Cursor、DeepCCC 和 DSH 会话。");
+        await platform.sendText(chatId, "/goal 支持 Codex、Antigravity、Cursor、DeepCCC 和 DSH 会话。");
         return;
       }
       const { action } = codexGoalCommand;
@@ -2956,7 +2988,7 @@ async function handleCommandInternal(
   }
 
   if (codexGoalCommand) {
-    await platform.sendText(chatId, "请先进入 Codex、Cursor、DeepCCC 或 DSH 会话，再使用 /goal。");
+    await platform.sendText(chatId, "请先进入 Codex、Antigravity、Cursor、DeepCCC 或 DSH 会话，再使用 /goal。");
     return;
   }
 
