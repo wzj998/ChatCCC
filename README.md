@@ -479,7 +479,7 @@ Antigravity 会话内发送 `/usage`（其他会话也可用 `/usage antigravity
 | `/git <子命令>` | 在当前会话工作目录执行 `git ...` 并回传输出 |
 | `/abd<内容>` | 去掉 `/abd` 前缀后把内容发给 Agent，并在消息末尾追加第一性原理需求澄清提示 |
 | `/plan <内容>` | 只读计划模式：仅允许读文件和 stop-stuck-loop 请求，不执行任何写操作 |
-| `/goal <目标>` | 在 Codex、Cursor、DeepCCC 或 DSH 会话设置持久目标。`/goal` 查看，`/goal edit <目标>` 修改，`/goal pause` 暂停，`/goal resume` 恢复，`/goal clear` 清除。 |
+| `/goal <目标>` | 在 Codex、Antigravity、Cursor、DeepCCC 或 DSH 会话设置目标。Anti 控制语义见下文；其他 Agent：`/goal` 查看，`/goal edit <目标>` 修改，`/goal pause` 暂停，`/goal resume` 恢复，`/goal clear` 清除。 |
 | `/ask <内容>` | 只读问答模式：与 /plan 相同，仅允许读文件和 stop-stuck-loop 请求 |
 | `/restart` | 重启机器人进程 |
 | `/restart safe` / `/restartsf` | 停止接受新任务，等待现有会话、缓存消息和依赖安装完成后重启 |
@@ -488,6 +488,10 @@ Antigravity 会话内发送 `/usage`（其他会话也可用 `/usage antigravity
 | `/safestatus` | 查看安全重启/更新的等待状态 |
 | `/cancelsf` | 取消尚未开始执行的安全重启/更新预约 |
 | `/deleteg` | 解散当前飞书会话群；Agent 会话记录保留 |
+
+Antigravity 使用 **CLI 原生 Goal**（不是 ChatCCC 的 8 轮托管循环）。用 /goal <目标> 或 /goal edit <目标> 在当前空闲会话启动；/goal 查看本机接入记录；/goal clear 请求原生取消（运行中经同连接注入，空闲时发起取消回合），仅收到 GOAL_CANCELLED 且请求正常结束后确认取消。原生 GOAL_COMPLETE 同样需要正常请求结束才确认完成；错误、中断、无标记等均显示未确认状态，不自动续跑。已确认结束的本地记录可用 /goal clear 清理。Anti 的 /goal pause、/goal resume 暂未映射；/stop 立即中断当前执行，但不等同于原生目标已取消，停止后可再发 /goal clear 请求取消，或明确用 /goal <目标> 重新开始。服务重启不会自动重启未知状态的目标；外部 CLI 设置的目标也不会伪装成本机已知状态。ACP 未公布原生 goal 命令时明确失败，不降级为普通提示词。当前执行中的普通回合需先结束或停止后才能设置新目标。原生 Goal 期间已在途注入的终结收尾预算为 60 秒；普通会话仍为 10 秒，不改变权限或停滞保护。
+
+原生行为参考：[Antigravity Goal 文档](https://antigravity.google/docs/commands/goal/)。
 
 Codex 使用原生 Goal。Cursor、DeepCCC、DSH 的目标由 ChatCCC 保存，按对应 Agent 的普通执行配置逐轮运行，支持命令、文件操作等已启用的工具。每次最多自动推进 8 轮，完成、受阻、状态缺失或结果重复时停止；服务重启后用 `/goal resume` 恢复。暂停和清除会停止后续调度。要中断正在执行的回合，使用 `/stop`。
 

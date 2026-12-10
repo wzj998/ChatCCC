@@ -5,6 +5,7 @@ import { client, methods, ndJsonStream, PROTOCOL_VERSION, type SessionUpdate } f
 
 import { ANTIGRAVITY_SESSION_PREFIX, USER_DATA_DIR } from "../config.ts";
 import { parseUserCommand, type ToolAdapter, type ToolPromptOptions, type UnifiedBlock } from "./adapter-interface.ts";
+import { antigravityGoals, ANTIGRAVITY_CANCEL_GOAL, createAntigravityGoalTextFilter, type AntigravityGoalStore, type AntigravityGoalRecord } from "../antigravity-goal.ts";
 import { startAntigravitySteering } from "./antigravity-steering.ts";
 import { AsyncQueue } from "./codex-app-server.ts";
 import { createCursorSessionMetaStore, type CursorSessionMetaStore } from "./cursor-session-meta-store.ts";
@@ -20,6 +21,7 @@ interface AntigravityOptions {
   model?: string;
   effort?: string;
   store?: CursorSessionMetaStore;
+  goalStore?: AntigravityGoalStore;
 }
 
 function toBlock(update: SessionUpdate): UnifiedBlock | undefined {
@@ -50,6 +52,7 @@ export function createAntigravityAdapter({
   model = "",
   effort = "",
   store = sessionStore,
+  goalStore = antigravityGoals,
 }: AntigravityOptions = {}): ToolAdapter {
   function connect(
     cwd: string,
@@ -178,9 +181,25 @@ export function createAntigravityAdapter({
       const mode = parseUserCommand(userText).mode ?? (/^\/(plan|ask)(?:\s|$)/.exec(userText.trimStart())?.[1] as "plan" | "ask" | undefined) ?? null;
       const updates = new AsyncQueue<UnifiedBlock>();
       let prompting = false;
+      let commandsKnown = false, goalAdvertised = false;
+      let wakeCapability: (() => void) | undefined;
+      let goal: AntigravityGoalRecord | null = null;
+      let goalFilter: ReturnType<typeof createAntigravityGoalTextFilter> | undefined;
+      let settled = false, steeringFailed = false;
       let steering: ReturnType<typeof startAntigravitySteering> | undefined;
       const connection = connect(cwd, signal, (id, update) => {
-        if (!prompting || id !== sessionId) return;
+        if (id !== sessionId) return;
+        if (update.sessionUpdate === "available_commands_update") {
+          commandsKnown = true;
+          goalAdvertised = update.availableCommands.some(command => command.name === "goal" || command.name === "/goal");
+          wakeCapability?.();
+        }
+        if (!prompting) return;
+        if (goalFilter && update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") {
+          const text = goalFilter.feed(update.content.text);
+          if (text) updates.push({ type: "text", text });
+          return;
+        }
         const block = toBlock(update);
         if (block) updates.push(block);
       }, sessionId, options, mode !== null);
@@ -197,13 +216,41 @@ export function createAntigravityAdapter({
         if (availableMode && resumed.modes?.currentModeId !== modeId) {
           await connection.peer.request(agent.session.setMode, { sessionId, modeId });
         }
+        if (options?.nativeGoal?.action === "start") {
+          if (!commandsKnown) {
+            await new Promise<void>((resolve, reject) => {
+              const finish = (error?: Error) => {
+                clearTimeout(timer); signal?.removeEventListener("abort", abort);
+                wakeCapability = undefined; error ? reject(error) : resolve();
+              };
+              const timer = setTimeout(() => finish(new Error("Antigravity 未及时公布原生 goal 命令；未作为普通消息执行。")), 5000);
+              const abort = () => finish(new Error("Antigravity Goal 启动已中断。"));
+              wakeCapability = () => finish(); signal?.addEventListener("abort", abort, { once: true });
+              if (signal?.aborted) abort();
+            });
+          }
+          if (!goalAdvertised) throw new Error("此 Antigravity ACP 会话未提供原生 goal 命令；请更新 CLI，未降级为普通消息。");
+          goal = goalStore.begin(sessionId, options.nativeGoal.objective);
+        } else {
+          goal = goalStore.read(sessionId);
+          if (options?.nativeGoal?.action === "cancel") {
+            if (!goal) throw new Error("ChatCCC 没有此会话的原生 Goal 记录，无法确认取消结果。");
+            goal = goalStore.requestCancel(sessionId);
+          }
+        }
+        if (goal && !["complete", "cancelled"].includes(goal.status)) {
+          goalFilter = createAntigravityGoalTextFilter();
+          options?.onNativeGoalMode?.();
+        }
+        const nativeText = options?.nativeGoal?.action === "start" ? "/goal " + options.nativeGoal.objective + "\n\n" + userText
+          : options?.nativeGoal?.action === "cancel" ? ANTIGRAVITY_CANCEL_GOAL + "\n\n" + userText : userText;
         prompting = true;
 
-        // The original prompt remains authoritative; steering uses this same peer/session.
+        // Keep /goal at the wire prefix despite the IM capability/user-message wrapper.
         let originalFinished = false;
         const completion = connection.peer.request(agent.session.prompt, {
           sessionId,
-          prompt: [{ type: "text", text: userText }],
+          prompt: [{ type: "text", text: nativeText }],
         }).then(
           (result) => ({ result }),
           (error: unknown) => ({ error }),
@@ -214,6 +261,7 @@ export function createAntigravityAdapter({
         });
         if (options?.drainInput && !mode && !originalFinished) {
           steering = startAntigravitySteering({
+            ...(goalFilter ? { finishTimeoutMs: 60_000 } : {}),
             drain: options.drainInput,
             send: async (text, cancellation) => {
               // ACP may settle a steering request only when the long-running turn ends.
@@ -225,7 +273,7 @@ export function createAntigravityAdapter({
               if (result.stopReason !== "end_turn") throw new Error("Antigravity rejected steering");
             },
             accepted: text => updates.push({ type: "input_injected", text }),
-            rejected: () => options.onInjectionRejected?.(),
+            rejected: () => { steeringFailed = true; options.onInjectionRejected?.(); },
             ended: () => updates.end(),
           });
         }
@@ -240,12 +288,21 @@ export function createAntigravityAdapter({
         if (outcome.result.stopReason !== "end_turn") {
           throw new Error(`Antigravity 提前结束会话（${outcome.result.stopReason}）。`);
         }
+        const remaining = goalFilter?.flush();
+        if (remaining) yield { type: "assistant", blocks: [{ type: "text", text: remaining }] };
+        if (goal && goalFilter) {
+          goalStore.setStatus(sessionId, goal.id, steeringFailed ? "unconfirmed" : goalFilter.terminal ?? "unconfirmed");
+        }
+        settled = true;
       } finally {
-        steering?.stop();
         try {
-          await connection.dispose();
+          if (!settled && goal && goalFilter) {
+            goalStore.setStatus(sessionId, goal.id, signal?.aborted ? "interrupted" : "error");
+          }
         } finally {
-          running.delete(sessionId);
+          steering?.stop();
+          try { await connection.dispose(); }
+          finally { running.delete(sessionId); }
         }
       }
     },

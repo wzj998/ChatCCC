@@ -4,6 +4,7 @@ interface SteeringOptions {
   accepted: (text: string) => void;
   rejected: () => void;
   ended: () => void;
+  finishTimeoutMs?: number;
 }
 
 /** One borrowed queue item at a time; acknowledgement belongs to the UI consumer. */
@@ -56,7 +57,7 @@ export function startAntigravitySteering(options: SteeringOptions) {
       clearInterval(timer);
       if (pending) {
         // Bound cleanup only after the original turn has actually ended.
-        finishTimer = setTimeout(() => controller.abort(), 10_000);
+        finishTimer = setTimeout(() => controller.abort(), options.finishTimeoutMs ?? 10_000);
         finishTimer.unref?.();
       }
       finishIfIdle();

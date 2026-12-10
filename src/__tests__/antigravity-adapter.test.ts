@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PassThrough } from "node:stream";
 import { createInterface } from "node:readline";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createAntigravityGoalStore } from "../antigravity-goal.ts";
 
 const spawn = vi.hoisted(() => vi.fn());
 vi.mock("node:child_process", async (importOriginal) => ({
@@ -164,4 +168,114 @@ describe("Antigravity explicit model and thinking level",()=>{
   expect(requests.filter(x=>x.method==="session/set_config_option").map(x=>[x.params.configId,x.params.value])).toEqual([["model","gemini-4-neon"],["thought_level","high"],["model","gemini-4-neon"],["thought_level","high"]]);
   expect(store.set).toHaveBeenLastCalledWith(sid,{cwd:process.cwd(),model:"gemini-4-neon-high"});
  });
+});
+
+describe("Antigravity native Goal wire integration", () => {
+  async function fixture({advertised=true, reply="done\n<!-- GOAL_COMPLETE -->", stopReason="end_turn", persistenceFailure=false, cancelled=false}={}) {
+    const dir=mkdtempSync(join(tmpdir(),"anti-goal-adapter-")), requests:any[]=[];
+    const goals=createAntigravityGoalStore(dir);vi.stubEnv("GEMINI_API_KEY","");
+    spawn.mockImplementation(()=>{
+      const stdin=new PassThrough(),stdout=new PassThrough(),stderr=new PassThrough();
+      const send=(x:object)=>stdout.write(JSON.stringify({jsonrpc:"2.0",...x})+"\n");
+      createInterface({input:stdin}).on("line",line=>{
+        const {id,method,params}=JSON.parse(line);if(!method)return;requests.push({method,params});
+        if(method==="initialize")send({id,result:{protocolVersion:1,authMethods:[{id:"oauth-personal",name:"Google"}],agentCapabilities:{sessionCapabilities:{resume:{}}}}});
+        else if(method==="session/resume"){
+          send({id,result:{}});
+          send({method:"session/update",params:{sessionId:params.sessionId,update:{sessionUpdate:"available_commands_update",availableCommands:advertised?[{name:"goal",description:"native"}]:[]}}});
+        } else if(method==="session/prompt"){
+          for(const text of reply)send({method:"session/update",params:{sessionId:params.sessionId,update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text}}}});
+          send({id,result:{stopReason}});
+        } else send({id,result:{}});
+      });
+      return Object.assign(new PassThrough(),{stdin,stdout,stderr});
+    });
+    const goalStore=persistenceFailure?{...goals,setStatus:()=>{throw new Error("goal disk failure");}}:goals;
+    const adapter=createAntigravityAdapter({enabled:true,store:{get:vi.fn(),set:vi.fn()},goalStore});
+    if(cancelled)goals.begin("goal-test","old task");
+    return {adapter,goals,requests,clean:()=>rmSync(dir,{recursive:true,force:true})};
+  }
+  it("puts native /goal first while preserving the entire wrapped prompt and strips split native markers", async()=>{
+    const f=await fixture();try{
+      const wrapped="[IM capabilities]\n[User message]\n/goal ship tests\n[/User message]",blocks:any[]=[];
+      for await(const m of f.adapter.prompt("goal-test",wrapped,process.cwd(),undefined,{nativeGoal:{action:"start",objective:"ship tests"}}))blocks.push(...m.blocks);
+      const wire=f.requests.find(x=>x.method==="session/prompt").params.prompt[0].text;
+      expect(wire.startsWith("/goal ship tests\n\n")).toBe(true);expect(wire).toContain(wrapped);
+      expect(blocks.filter(x=>x.type==="text").map(x=>x.text).join("")).toBe("done\n");
+      expect(f.goals.read("goal-test")?.status).toBe("complete");
+      expect(f.requests.filter(x=>x.method==="session/prompt")).toHaveLength(1);
+    }finally{f.clean();}
+  });
+  it("fails closed if ACP does not advertise native Goal, instead of sending a plain prompt",async()=>{
+    const f=await fixture({advertised:false});try{
+      await expect(async()=>{for await(const _ of f.adapter.prompt("goal-test","task",process.cwd(),undefined,{nativeGoal:{action:"start",objective:"task"}})){} }).rejects.toThrow("未提供原生");
+      expect(f.requests.some(x=>x.method==="session/prompt")).toBe(false);expect(f.goals.read("goal-test")).toBeNull();
+    }finally{f.clean();}
+  });
+  it.each(["done","max_tokens"])("does not call %s a confirmed completion without a marker/end_turn",async stop=>{
+    const f=await fixture({reply:stop==="done"?"all done":"<!-- GOAL_COMPLETE -->",stopReason:stop==="done"?"end_turn":"max_tokens"});try{
+      const run=async()=>{for await(const _ of f.adapter.prompt("goal-test","task",process.cwd(),undefined,{nativeGoal:{action:"start",objective:"task"}})){}};
+      if(stop==="done"){await run();expect(f.goals.read("goal-test")?.status).toBe("unconfirmed");}
+      else{await expect(run()).rejects.toThrow("提前结束");expect(f.goals.read("goal-test")?.status).toBe("error");}
+    }finally{f.clean();}
+  });
+  it("uses a normal cancellation request, not another /goal, and waits for the native cancel marker",async()=>{
+    const f=await fixture({reply:"Cancelled\n<!-- GOAL_CANCELLED -->",cancelled:true});try{
+      for await(const _ of f.adapter.prompt("goal-test","cancel please",process.cwd(),undefined,{nativeGoal:{action:"cancel"}})){}
+      const wire=f.requests.find(x=>x.method==="session/prompt").params.prompt[0].text;
+      expect(wire).toMatch(/^Stop and cancel/);expect(wire).not.toMatch(/^\/goal/);
+      expect(f.goals.read("goal-test")?.status).toBe("cancelled");
+    }finally{f.clean();}
+  });
+  it("records /stop interruption without inventing native cancellation",async()=>{
+    const f=await fixture({reply:"running"});const controller=new AbortController();
+    try{
+      const run=async()=>{
+        for await(const _ of f.adapter.prompt("goal-test","task",process.cwd(),controller.signal,{nativeGoal:{action:"start",objective:"task"}})){controller.abort();}
+      };
+      await expect(run()).rejects.toBeDefined();expect(f.goals.read("goal-test")?.status).toBe("interrupted");
+    }finally{f.clean();}
+  });
+  it("releases the native process scope even if goal-state persistence fails",async()=>{
+    const f=await fixture({persistenceFailure:true});try{
+      const run=async()=>{for await(const _ of f.adapter.prompt("goal-test","task",process.cwd(),undefined,{nativeGoal:{action:"start",objective:"task"}})){}};
+      await expect(run()).rejects.toThrow("goal disk failure");
+      await expect(run()).rejects.not.toThrow("仍在执行");
+    }finally{f.clean();}
+  });
+});
+
+describe("Native Goal cancellation acknowledgement",()=>{
+  it.each([false,true])("tracks same-connection cancellation, not a failed steering acknowledgement (reject=%s)",async reject=>{
+    const dir=mkdtempSync(join(tmpdir(),"anti-goal-live-cancel-"));const goals=createAntigravityGoalStore(dir);
+    const requests:any[]=[];vi.stubEnv("GEMINI_API_KEY","");
+    spawn.mockImplementation(()=>{
+      const stdin=new PassThrough(),stdout=new PassThrough(),stderr=new PassThrough();
+      const send=(x:object)=>stdout.write(JSON.stringify({jsonrpc:"2.0",...x})+"\n");let root:any;
+      createInterface({input:stdin}).on("line",line=>{
+        const {id,method,params}=JSON.parse(line);if(!method)return;requests.push({method,params});
+        if(method==="initialize")send({id,result:{protocolVersion:1,authMethods:[{id:"oauth-personal",name:"Google"}],agentCapabilities:{sessionCapabilities:{resume:{}}}}});
+        else if(method==="session/resume"){
+          send({id,result:{}});
+          send({method:"session/update",params:{sessionId:params.sessionId,update:{sessionUpdate:"available_commands_update",availableCommands:[{name:"goal",description:"native"}]}}});
+        }else if(method==="session/prompt"&&params.prompt[0].text.startsWith("/goal ")){
+          root=id;
+          send({method:"session/update",params:{sessionId:params.sessionId,update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text:"ready"}}}});
+        }else if(method==="session/prompt"){
+          send({method:"session/update",params:{sessionId:params.sessionId,update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text:" cancelled<!-- GOAL_CANCELLED -->"}}}});
+          send({id:root,result:{stopReason:"end_turn"}});
+          if(reject)send({id,error:{code:-32000,message:"cancel request failed"}});
+          else send({id,result:{stopReason:"end_turn"}});
+        }else send({id,result:{}});
+      });return Object.assign(new PassThrough(),{stdin,stdout,stderr});
+    });
+    try{
+      const adapter=createAntigravityAdapter({enabled:true,store:{get:vi.fn(),set:vi.fn()},goalStore:goals});
+      const rejected=vi.fn(),drain=vi.fn().mockReturnValueOnce("Stop and cancel the current goal.").mockReturnValue(undefined);
+      for await(const _ of adapter.prompt("live-goal","wrapped task",process.cwd(),undefined,{nativeGoal:{action:"start",objective:"wait for cancel"},drainInput:drain,onInjectionRejected:rejected})){}
+      expect(requests.filter(x=>x.method==="session/prompt")).toHaveLength(2);
+      expect(goals.read("live-goal")?.status).toBe(reject?"unconfirmed":"cancelled");
+      expect(rejected).toHaveBeenCalledTimes(reject?1:0);
+    }finally{rmSync(dir,{recursive:true,force:true});}
+  });
 });

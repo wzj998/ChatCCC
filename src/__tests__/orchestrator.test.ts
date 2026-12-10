@@ -9,6 +9,10 @@ import type { SessionInfo, ToolAdapter } from "../adapters/adapter-interface.ts"
 const mockStreamStates = new Map<string, { status: "running" | "done" | "stopped"; finalReply: string }>();
 const mockGetCodexUsageSummary = vi.hoisted(() => vi.fn());
 const mockGetCursorUsageSummary = vi.hoisted(() => vi.fn());
+const mockNativeGoals = vi.hoisted(() => ({ read: vi.fn(), requestCancel: vi.fn(), clearEnded: vi.fn() }));
+vi.mock("../antigravity-goal.ts", async importOriginal => ({
+  ...await importOriginal<typeof import("../antigravity-goal.ts")>(), antigravityGoals: mockNativeGoals,
+}));
 const mockGetAntigravityUsageSummary = vi.hoisted(() => vi.fn());
 vi.mock("../antigravity-usage.ts", async (importOriginal) => ({
   ...await importOriginal<typeof import("../antigravity-usage.ts")>(),
@@ -103,6 +107,8 @@ import {
 import {
   activePrompts,
   dequeueMessage,
+  shiftInjection,
+  pushInjection,
   getChatsForSession,
   resetBindingState,
 } from "../session-chat-binding.ts";
@@ -172,6 +178,9 @@ describe("handleCommand WeChat processing ack", () => {
     config.dsh.baseUrl = "https://api.deepseek.com/v1";
     config.dsh.model = "deepseek-v4-flash";
     mockStreamStates.clear();
+    mockNativeGoals.read.mockReset().mockReturnValue(null);
+    mockNativeGoals.requestCancel.mockReset();
+    mockNativeGoals.clearEnded.mockReset();
     mockGetCodexUsageSummary.mockReset();
     mockGetCursorUsageSummary.mockReset();
     mockGetChatGptSubscriptionStatus.mockReset();
@@ -1570,6 +1579,61 @@ describe("handleCommand WeChat processing ack", () => {
     const helpCard = vi.mocked(helpPlatform.sendRawCard).mock.calls.at(-1)?.[1] as string;
     expect(helpCard).toContain("/new ccc");
     expect(helpCard).toContain("CCC Agent");
+  });
+
+  it("routes Antigravity /goal into one native goal turn rather than the managed loop", async () => {
+    const platform = mockPlatform("feishu");
+    platform.getChatInfo = vi.fn(async () => ({ name: "Anti", description: "Antigravity Session: 11111111-1111-4111-8111-111111111111" }));
+    platform.extractSessionInfo = vi.fn(() => ({ sessionId: "11111111-1111-4111-8111-111111111111", tool: "antigravity" }));
+    const prompt = vi.fn(async function* () { yield {type:"assistant" as const, blocks:[{type:"text" as const,text:"native done"}]}; });
+    _setAdapterForToolForTest("antigravity", {...mockAdapter("11111111-1111-4111-8111-111111111111"), prompt});
+    await recordSessionRegistry({chatId:"native-goal-chat",sessionId:"11111111-1111-4111-8111-111111111111",tool:"antigravity",chatName:"Anti",running:false});
+    await handleCommand(platform,"/goal verify the release","native-goal-chat","ou-user",Date.now(),"group");
+    expect(prompt).toHaveBeenCalledTimes(1);
+    expect(prompt).toHaveBeenCalledWith("11111111-1111-4111-8111-111111111111",expect.stringContaining("/goal verify the release"),expect.any(String),expect.any(AbortSignal),expect.objectContaining({nativeGoal:{action:"start",objective:"verify the release"}}));
+  });
+
+  it.each(["/goal", "/goal pause", "/goal resume"])("does not invoke a model for Anti status or unimplemented control %s", async command => {
+    const platform=mockPlatform("feishu"), sid="22222222-2222-4222-8222-222222222222";
+    platform.extractSessionInfo=vi.fn(()=>({sessionId:sid,tool:"antigravity"}));
+    const prompt=vi.fn(async function*(){yield {type:"assistant" as const,blocks:[]};});
+    _setAdapterForToolForTest("antigravity",{...mockAdapter(sid),prompt});
+    mockNativeGoals.read.mockReturnValue({id:"goal",objective:"ship tests",status:"complete",updatedAt:"2026-12-11T00:00:00Z"});
+    await handleCommand(platform,command,"anti-control","ou-user",Date.now(),"group");
+    expect(prompt).not.toHaveBeenCalled();
+    expect(platform.sendText).toHaveBeenCalledWith("anti-control",expect.stringContaining(command==="/goal"?"complete":"尚未映射"));
+  });
+  it.each([false,true])("routes Anti cancel through the native turn or the live injection queue (busy=%s)",async busy=>{
+    const platform=mockPlatform("feishu"),sid="33333333-3333-4333-8333-333333333333";
+    platform.extractSessionInfo=vi.fn(()=>({sessionId:sid,tool:"antigravity"}));
+    const prompt=vi.fn(async function*(){yield {type:"assistant" as const,blocks:[]};});
+    _setAdapterForToolForTest("antigravity",{...mockAdapter(sid),prompt});
+    mockNativeGoals.read.mockReturnValue({id:"goal",objective:"ship tests",status:"active",updatedAt:"2026-12-11T00:00:00Z"});
+    if(busy)activePrompts.set(sid,{controller:new AbortController(),stopped:false,startTime:Date.now()});
+    await handleCommand(platform,"/goal clear","anti-control","ou-user",Date.now(),"group");
+    if(busy){
+      expect(prompt).not.toHaveBeenCalled();expect(shiftInjection(sid)?.text).toMatch(/^Stop and cancel/);
+      expect(mockNativeGoals.requestCancel).toHaveBeenCalledWith(sid);
+      expect(platform.sendText).toHaveBeenCalledWith("anti-control",expect.stringContaining("收到原生取消标记"));
+    }else expect(prompt).toHaveBeenCalledWith(sid,expect.any(String),expect.any(String),expect.any(AbortSignal),expect.objectContaining({nativeGoal:{action:"cancel"}}));
+  });
+  it("does not mark Anti cancelled when its injection queue is full",async()=>{
+    const platform=mockPlatform("feishu"),sid="44444444-4444-4444-8444-444444444444";
+    platform.extractSessionInfo=vi.fn(()=>({sessionId:sid,tool:"antigravity"}));
+    mockNativeGoals.read.mockReturnValue({id:"goal",objective:"task",status:"active",updatedAt:"2026-12-11T00:00:00Z"});
+    activePrompts.set(sid,{controller:new AbortController(),stopped:false,startTime:Date.now()});
+    for(let n=0;n<100;n++)pushInjection(sid,{text:"pending",chatId:"anti-control",openId:"ou-user",msgTimestamp:Date.now(),chatType:"group"});
+    await handleCommand(platform,"/goal clear","anti-control","ou-user",Date.now(),"group");
+    expect(mockNativeGoals.requestCancel).not.toHaveBeenCalled();
+    expect(platform.sendText).toHaveBeenCalledWith("anti-control",expect.stringContaining("队列已满"));
+  });
+  it("clears only acknowledged ended local records without a provider call",async()=>{
+    const platform=mockPlatform("feishu"),sid="55555555-5555-4555-8555-555555555555";
+    platform.extractSessionInfo=vi.fn(()=>({sessionId:sid,tool:"antigravity"}));
+    mockNativeGoals.read.mockReturnValue({id:"goal",objective:"task",status:"cancelled",updatedAt:"2026-12-11T00:00:00Z"});
+    await handleCommand(platform,"/goal clear","anti-control","ou-user",Date.now(),"group");
+    expect(mockNativeGoals.clearEnded).toHaveBeenCalledWith(sid);
+    expect(platform.sendText).toHaveBeenCalledWith("anti-control",expect.stringContaining("本地已结束"));
   });
 
   it("shows Antigravity configuration instead of Claude for an unbound /model query", async () => {
