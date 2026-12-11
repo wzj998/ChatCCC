@@ -279,3 +279,160 @@ describe("Native Goal cancellation acknowledgement",()=>{
     }finally{rmSync(dir,{recursive:true,force:true});}
   });
 });
+
+describe("Antigravity configured alternative",()=>{
+  it("switches once from Neon to Carbon on an explicit pre-output quota rejection in the same session",async()=>{
+    const requests:any[]=[],store={get:vi.fn(),set:vi.fn()};let selected="gemini-4-neon",attempts=0;
+    const config=()=>[{id:"model",name:"Model",type:"select",currentValue:selected,options:[{value:"gemini-4-neon",name:"Neon"},{value:"gemini-4-carbon",name:"Carbon"}]},{id:"thought_level",name:"Thinking",type:"select",currentValue:"high",options:[{value:"high",name:"High"}]}];
+    spawn.mockImplementation(()=>{
+      const stdin=new PassThrough(),stdout=new PassThrough(),stderr=new PassThrough();
+      const send=(x:object)=>stdout.write(JSON.stringify({jsonrpc:"2.0",...x})+"\n");
+      createInterface({input:stdin}).on("line",line=>{
+        const {id,method,params}=JSON.parse(line);if(!method)return;requests.push({method,params});
+        if(method==="initialize")send({id,result:{protocolVersion:1,authMethods:[{id:"oauth-personal",name:"Google"}],agentCapabilities:{sessionCapabilities:{resume:{}}}}});
+        else if(method==="session/resume")send({id,result:{configOptions:config(),models:{currentModelId:"gemini-4-neon-high",availableModels:[{modelId:"gemini-4-neon-high",name:"Neon"},{modelId:"gemini-4-carbon-high",name:"Carbon"}]}}});
+        else if(method==="session/set_config_option"){if(params.configId==="model")selected=params.value;send({id,result:{configOptions:config()}});}
+        else if(method==="session/prompt"){
+          attempts++;
+          if(attempts===1)send({id,error:{code:-32603,message:"RESOURCE_EXHAUSTED: HTTP 429 quota exceeded"}});
+          else{send({method:"session/update",params:{sessionId:params.sessionId,update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text:"carbon response"}}}});send({id,result:{stopReason:"end_turn"}});}
+        }else send({id,result:{}});
+      });return Object.assign(new PassThrough(),{stdin,stdout,stderr});
+    });
+    vi.stubEnv("GEMINI_API_KEY","");
+    const a=createAntigravityAdapter({enabled:true,model:"gemini-4-neon",alternativeModel:"gemini-4-carbon",effort:"high",store});
+    const blocks:any[]=[];let error:unknown;
+    try{for await(const m of a.prompt("fallback-test","do work",process.cwd()))blocks.push(...m.blocks);}catch(e){error=e;}
+    expect(error).toBeUndefined();expect(attempts).toBe(2);
+    expect(requests.filter(x=>x.method==="session/prompt").map(x=>x.params.sessionId)).toEqual(["fallback-test","fallback-test"]);
+    expect(blocks.filter(x=>x.type==="text").map(x=>x.text).join("")).toBe("carbon response");
+    expect(store.set).toHaveBeenLastCalledWith("fallback-test",{cwd:process.cwd(),model:"gemini-4-carbon-high"});
+  });
+});
+
+describe("Antigravity safe fallback boundaries",()=>{
+  async function fixture({before="",message="RESOURCE_EXHAUSTED quota exceeded",code=-32603,alternative="gemini-4-carbon",primary="gemini-4-neon",secondFails=false,advertiseAlternative=true,late=false,nativeGoal=false,inject=false,abortDuringSwitch=false,injectOnAlternative=false}={}){
+    const dir=mkdtempSync(join(tmpdir(),"anti-safe-fallback-")), goals=createAntigravityGoalStore(dir);
+    let selected=primary,rootId:any;const prompts:any[]=[],settings:any[]=[];const controller=new AbortController();
+    const config=()=>[{id:"model",name:"Model",type:"select",currentValue:selected,options:[{value:primary,name:"Primary"},...(advertiseAlternative?[{value:"gemini-4-carbon",name:"Carbon"}]:[])]},{id:"thought_level",name:"Thinking",type:"select",currentValue:"high",options:[{value:"high",name:"High"}]}];
+    spawn.mockImplementation(()=>{
+      const stdin=new PassThrough(),stdout=new PassThrough(),stderr=new PassThrough();
+      const send=(x:object)=>stdout.write(JSON.stringify({jsonrpc:"2.0",...x})+"\n");
+      const event=(update:object)=>send({method:"session/update",params:{sessionId:"safe-fallback",update}});
+      createInterface({input:stdin}).on("line",line=>{
+        const {id,method,params}=JSON.parse(line);if(!method)return;
+        if(method==="initialize")send({id,result:{protocolVersion:1,authMethods:[{id:"oauth-personal",name:"Google"}],agentCapabilities:{sessionCapabilities:{resume:{}}}}});
+        else if(method==="session/resume"){
+          send({id,result:{configOptions:config(),modes:{currentModeId:"default",availableModes:[{id:"default",name:"Normal"},{id:"plan",name:"Plan"}]},models:{currentModelId:primary+"-high",availableModels:[{modelId:primary+"-high",name:"Primary"},{modelId:"gemini-4-carbon-high",name:"Carbon"}]}}});
+          event({sessionUpdate:"available_commands_update",availableCommands:[{name:"goal",description:"Native"}]});
+        }else if(method==="session/set_config_option"){
+          settings.push(params);
+          if(params.configId==="model")selected=params.value;
+          if(abortDuringSwitch&&selected==="gemini-4-carbon")controller.abort();
+          if(late&&selected==="gemini-4-carbon")event({sessionUpdate:"tool_call",toolCallId:"late-call",title:"late tool",status:"in_progress"});
+          send({id,result:{configOptions:config()}});
+        }else if(method==="session/prompt"){
+          prompts.push({text:params.prompt[0].text,model:selected});
+          if(injectOnAlternative&&params.prompt[0].text==="followup"){
+            if(nativeGoal)event({sessionUpdate:"agent_message_chunk",content:{type:"text",text:"cancelled<!-- GOAL_CANCELLED -->"}});
+            send({id,result:{stopReason:"end_turn"}});send({id:rootId,result:{stopReason:"end_turn"}});return;
+          }
+          if(injectOnAlternative&&prompts.length===2){
+            rootId=id;event({sessionUpdate:"agent_message_chunk",content:{type:"text",text:"working"}});return;
+          }
+          if(inject&&params.prompt[0].text==="followup"){
+            send({id,result:{stopReason:"end_turn"}});send({id:rootId,error:{code,message}});return;
+          }
+          if(prompts.length===1){
+            if(inject){rootId=id;return;}
+            if(before==="tool")event({sessionUpdate:"tool_call",toolCallId:"call",title:"write file",status:"in_progress"});
+            if(before==="text")event({sessionUpdate:"agent_message_chunk",content:{type:"text",text:"already started"}});
+            if(before==="thinking")event({sessionUpdate:"agent_thought_chunk",content:{type:"text",text:"thinking"}});
+            send({id,error:{code,message}});
+          }else if(secondFails)send({id,error:{code,message}});
+          else{
+            event({sessionUpdate:"agent_message_chunk",content:{type:"text",text:nativeGoal?"done<!-- GOAL_COMPLETE -->":"carbon done"}});
+            send({id,result:{stopReason:"end_turn"}});
+          }
+        }else send({id,result:{}});
+      });return Object.assign(new PassThrough(),{stdin,stdout,stderr});
+    });
+    vi.stubEnv("GEMINI_API_KEY","");
+    const adapter=createAntigravityAdapter({enabled:true,model:primary,alternativeModel:alternative,effort:"high",goalStore:goals,store:{get:vi.fn(),set:vi.fn()}});
+    return{adapter,prompts,settings,goals,controller,clean:()=>rmSync(dir,{recursive:true,force:true})};
+  }
+  it.each(["tool","text","thinking"])("never replays after %s progress, even if the RPC then reports quota exhaustion",async before=>{
+    const f=await fixture({before});try{
+      await expect(async()=>{for await(const _ of f.adapter.prompt("safe-fallback","work",process.cwd())){}}).rejects.toBeDefined();
+      expect(f.prompts).toHaveLength(1);expect(f.settings.some(x=>x.value==="gemini-4-carbon")).toBe(false);
+    }finally{f.clean();}
+  });
+  it.each([{message:"deadline exceeded HTTP 503"},{message:"UNAUTHENTICATED",code:401},{message:"permission denied",code:403},{message:"invalid parameter",code:400}])("does not retry terminal/ambiguous error %j",async error=>{
+    const f=await fixture(error);try{
+      await expect(async()=>{for await(const _ of f.adapter.prompt("safe-fallback","work",process.cwd())){}}).rejects.toBeDefined();
+      expect(f.prompts).toHaveLength(1);
+    }finally{f.clean();}
+  });
+  it.each([{alternative:""},{primary:"gemini-4-carbon",alternative:"gemini-4-carbon"}])("does not retry a disabled or identical alternative %j",async config=>{
+    const f=await fixture(config);try{
+      await expect(async()=>{for await(const _ of f.adapter.prompt("safe-fallback","work",process.cwd())){}}).rejects.toBeDefined();expect(f.prompts).toHaveLength(1);
+    }finally{f.clean();}
+  });
+  it("tries Carbon at most once if both models reject the request",async()=>{
+    const f=await fixture({secondFails:true});try{
+      await expect(async()=>{for await(const _ of f.adapter.prompt("safe-fallback","work",process.cwd())){}}).rejects.toBeDefined();
+      expect(f.prompts.map(x=>x.model)).toEqual(["gemini-4-neon","gemini-4-carbon"]);
+    }finally{f.clean();}
+  });
+  it("does not send a fallback prompt unless the server advertises/acknowledges the alternative",async()=>{
+    const f=await fixture({advertiseAlternative:false});try{
+      await expect(async()=>{for await(const _ of f.adapter.prompt("safe-fallback","work",process.cwd())){}}).rejects.toThrow("不支持所选配置");
+      expect(f.prompts).toHaveLength(1);
+    }finally{f.clean();}
+  });
+  it("rechecks for late native tool activity before replaying on Carbon",async()=>{
+    const f=await fixture({late:true});try{
+      await expect(async()=>{for await(const _ of f.adapter.prompt("safe-fallback","work",process.cwd())){}}).rejects.toBeDefined();expect(f.prompts).toHaveLength(1);
+    }finally{f.clean();}
+  });
+  it("honors /stop while selecting the alternative and never sends its prompt",async()=>{
+    const f=await fixture({abortDuringSwitch:true});try{
+      await expect(async()=>{for await(const _ of f.adapter.prompt("safe-fallback","work",process.cwd(),f.controller.signal)){}}).rejects.toBeDefined();
+      expect(f.controller.signal.aborted).toBe(true);expect(f.prompts).toHaveLength(1);
+    }finally{f.clean();}
+  });
+  it("preserves read-only mode and sandbox permission policy across fallback",async()=>{
+    const f=await fixture();try{
+      for await(const _ of f.adapter.prompt("safe-fallback","/plan research only",process.cwd())){}
+      expect(f.prompts).toHaveLength(2);
+      expect(spawn).toHaveBeenLastCalledWith("agy",["acp","--sandbox"],expect.any(Object));
+    }finally{f.clean();}
+  });
+  it("preserves native Goal activation/filtering on the single safe alternative attempt",async()=>{
+    const f=await fixture({nativeGoal:true});try{
+      const blocks:any[]=[];for await(const m of f.adapter.prompt("safe-fallback","wrapped context",process.cwd(),undefined,{nativeGoal:{action:"start",objective:"verify"}}))blocks.push(...m.blocks);
+      expect(f.prompts).toHaveLength(2);expect(f.prompts[0].text).toBe(f.prompts[1].text);expect(f.prompts[1].text).toMatch(/^\/goal verify/);
+      expect(f.goals.read("safe-fallback")?.status).toBe("complete");
+      expect(blocks.filter(x=>x.type==="text").map(x=>x.text).join("")).toBe("done");
+    }finally{f.clean();}
+  });
+  it.each([false,true])("keeps live input and native Goal cancellation usable while Carbon is running (goal=%s)",async nativeGoal=>{
+    const f=await fixture({injectOnAlternative:true,nativeGoal});try{
+      let ready=false,sent=false;
+      const options={drainInput:()=>{if(ready&&!sent){sent=true;return "followup";}},...(nativeGoal?{nativeGoal:{action:"start" as const,objective:"wait for cancellation"}}:{})};
+      for await(const m of f.adapter.prompt("safe-fallback","work",process.cwd(),undefined,options))
+        for(const b of m.blocks)if(b.type==="text"&&b.text.includes("working"))ready=true;
+      expect(sent).toBe(true);
+      expect(f.prompts.map(x=>x.model)).toEqual(["gemini-4-neon","gemini-4-carbon","gemini-4-carbon"]);
+      if(nativeGoal)expect(f.goals.read("safe-fallback")?.status).toBe("cancelled");
+    }finally{f.clean();}
+  });
+  it("does not replay an original request after borrowing live user input",async()=>{
+    const f=await fixture({inject:true});try{
+      const drain=vi.fn().mockReturnValueOnce("followup").mockReturnValue(undefined);
+      await expect(async()=>{for await(const _ of f.adapter.prompt("safe-fallback","work",process.cwd(),undefined,{drainInput:drain})){}}).rejects.toBeDefined();
+      expect(f.prompts.map(x=>x.text)).toEqual(["work","followup"]);
+      expect(f.settings.some(x=>x.value==="gemini-4-carbon")).toBe(false);
+    }finally{f.clean();}
+  });
+});

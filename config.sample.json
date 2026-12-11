@@ -18,6 +18,13 @@
   "port": 18080,
   "gitTimeoutSeconds": 180,
   "allowInterrupt": false,
+  "antigravity": {
+    "enabled": false,
+    "defaultAgent": false,
+    "path": "agy",
+    "model": "gemini-4-neon",
+    "alternativeModel": "gemini-4-carbon"
+  },
   "rawStreamLogs": {
     "claude": {
       "enabled": false,
@@ -43,11 +50,6 @@
       "retentionDays": 7,
       "keepCompleted": false
     },
-    "antigravity": {
-    "enabled": false,
-    "defaultAgent": false,
-    "path": "agy"
-  },
   "dsh": {
       "enabled": false,
       "maxBytesPerTurn": 52428800,
