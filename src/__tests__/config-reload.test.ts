@@ -306,3 +306,12 @@ describe("resolveDefaultAgentTool", () => {
     expect(resolveDefaultAgentTool(cfg)).toBe("ccc");
   });
 });
+
+describe("Antigravity primary/alternative runtime config",()=>{
+  it("preserves Neon/Carbon and exposes both after config reload",()=>{
+    applyLoadedConfig({...structuredClone(baseAppConfig),antigravity:{enabled:true,defaultAgent:true,path:"agy",model:"gemini-4-neon",alternativeModel:"gemini-4-carbon",effort:"high"}});
+    expect(config.antigravity?.alternativeModel).toBe("gemini-4-carbon");
+    expect(getAllModelsForTool("antigravity")).toEqual(["gemini-4-neon","gemini-4-carbon"]);
+    expect(resolveDefaultAgentTool({...config,claude:{...config.claude,defaultAgent:false}})).toBe("antigravity");
+  });
+});

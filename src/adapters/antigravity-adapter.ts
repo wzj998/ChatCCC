@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { isAntigravityAdmissionFailure, isSameAntigravityModel } from "../antigravity-fallback.ts";
 import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { client, methods, ndJsonStream, PROTOCOL_VERSION, type SessionUpdate } from "@agentclientprotocol/sdk";
@@ -19,6 +20,7 @@ interface AntigravityOptions {
   enabled?: boolean;
   path?: string;
   model?: string;
+  alternativeModel?: string;
   effort?: string;
   store?: CursorSessionMetaStore;
   goalStore?: AntigravityGoalStore;
@@ -50,6 +52,7 @@ export function createAntigravityAdapter({
   enabled = false,
   path = "agy",
   model = "",
+  alternativeModel = "",
   effort = "",
   store = sessionStore,
   goalStore = antigravityGoals,
@@ -108,7 +111,7 @@ export function createAntigravityAdapter({
       async configureSession(sessionId: string, state: {
         models?: { currentModelId?: string; availableModels?: readonly { modelId: string }[] } | null;
         configOptions?: readonly { id: string; currentValue?: unknown; options?: unknown }[] | null;
-      }): Promise<string | undefined> {
+      }, selectedModel = model): Promise<string | undefined> {
         let settings = state.configOptions;
         const contains = (options: unknown, value: string): boolean => Array.isArray(options)
           && options.some(option => option && typeof option === "object"
@@ -124,14 +127,14 @@ export function createAntigravityAdapter({
             throw new Error("Antigravity 未确认配置生效：" + configId);
           }
         };
-        if (model.trim()) await apply("model", model.trim());
+        if (selectedModel.trim()) await apply("model", selectedModel.trim());
         if (effort.trim()) await apply("thought_level", effort.trim().toLowerCase());
         const family = settings?.find(item => item.id === "model")?.currentValue;
         const thinking = settings?.find(item => item.id === "thought_level")?.currentValue;
         const available = state.models?.availableModels;
         const candidate = typeof family === "string" && typeof thinking === "string" ? family + "-" + thinking : undefined;
         if (candidate && available?.some(item => item.modelId === candidate)) return candidate;
-        if (typeof family === "string" && available?.some(item => item.modelId === family)) return family;
+        if (typeof family === "string") return family;
         return state.models?.currentModelId;
       },
       async initialize() {
@@ -186,6 +189,7 @@ export function createAntigravityAdapter({
       let goal: AntigravityGoalRecord | null = null;
       let goalFilter: ReturnType<typeof createAntigravityGoalTextFilter> | undefined;
       let settled = false, steeringFailed = false;
+      let responseStarted = false, inputBorrowed = false, fallbackSwitching = false;
       let steering: ReturnType<typeof startAntigravitySteering> | undefined;
       const connection = connect(cwd, signal, (id, update) => {
         if (id !== sessionId) return;
@@ -195,6 +199,10 @@ export function createAntigravityAdapter({
           wakeCapability?.();
         }
         if (!prompting) return;
+        if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update" || update.sessionUpdate === "plan") responseStarted = true;
+        if (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") {
+          if (update.content.type !== "text" || update.content.text.length > 0) responseStarted = true;
+        }
         if (goalFilter && update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") {
           const text = goalFilter.feed(update.content.text);
           if (text) updates.push({ type: "text", text });
@@ -248,10 +256,29 @@ export function createAntigravityAdapter({
 
         // Keep /goal at the wire prefix despite the IM capability/user-message wrapper.
         let originalFinished = false;
-        const completion = connection.peer.request(agent.session.prompt, {
-          sessionId,
-          prompt: [{ type: "text", text: nativeText }],
-        }).then(
+        const requestPrompt = () => connection.peer.request(agent.session.prompt, {
+          sessionId, prompt: [{ type: "text", text: nativeText }],
+        });
+        const completion = (async () => {
+          try { return await requestPrompt(); }
+          catch (error) {
+            const alternative = alternativeModel.trim();
+            const primary = observedModel || model.trim();
+            if (signal?.aborted || responseStarted || inputBorrowed || !alternative ||
+                isSameAntigravityModel(primary, alternative) || !isAntigravityAdmissionFailure(error)) throw error;
+            fallbackSwitching = true;
+            try {
+              const selected = await connection.configureSession(sessionId, resumed, alternative);
+              if (selected) await store.set(sessionId, { cwd, model: selected });
+              // A late frame/injection while settings are changing makes replay unsafe.
+              if (signal?.aborted || responseStarted || inputBorrowed) throw error;
+              console.warn("[Antigravity] Pre-output admission failure; using configured alternative", { sessionId, from: primary, to: selected || alternative });
+              updates.push({ type: "agent_status", status: "reconnecting", attempt: 2 });
+              fallbackSwitching = false; // Resume live input as soon as selection is complete.
+              return await requestPrompt(); // Exactly one alternative attempt; never retry recursively.
+            } finally { fallbackSwitching = false; }
+          }
+        })().then(
           (result) => ({ result }),
           (error: unknown) => ({ error }),
         ).finally(() => {
@@ -262,7 +289,12 @@ export function createAntigravityAdapter({
         if (options?.drainInput && !mode && !originalFinished) {
           steering = startAntigravitySteering({
             ...(goalFilter ? { finishTimeoutMs: 60_000 } : {}),
-            drain: options.drainInput,
+            drain: () => {
+              if (fallbackSwitching) return undefined;
+              const text = options.drainInput?.();
+              if (text) inputBorrowed = true;
+              return text;
+            },
             send: async (text, cancellation) => {
               // ACP may settle a steering request only when the long-running turn ends.
               // Do not expire a valid injected message on an arbitrary short timeout.

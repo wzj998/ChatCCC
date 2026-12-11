@@ -1,3 +1,4 @@
+import { ANTIGRAVITY_DEFAULT_MODEL, ANTIGRAVITY_DEFAULT_ALTERNATIVE, normalizeAntigravityModels } from "./antigravity-fallback.ts";
 import { existsSync, readFileSync, copyFileSync, writeFileSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { appendFile, cp, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
@@ -169,6 +170,8 @@ export interface AntigravityConfig {
   path: string;
   /** ACP model picker value, e.g. gemini-4-neon; empty follows the CLI. */
   model?: string;
+  /** Optional pre-output admission-error fallback; empty disables automatic fallback. */
+  alternativeModel?: string;
   /** ACP thought_level value; empty follows the CLI. */
   effort?: string;
 }
@@ -277,6 +280,7 @@ export function getAllModelsForTool(tool: string, cfg: AppConfig = config): stri
     collect(cfg.dsh.alternativeModel);
   } else if (tool === "antigravity") {
     collect(cfg.antigravity?.model);
+    collect(cfg.antigravity?.alternativeModel);
   }
 
   return Array.from(seen).slice(0, 100);
@@ -566,7 +570,7 @@ function loadConfig(): AppConfig {
       compactionTimeoutMs: DEFAULT_CCC_COMPACTION_TIMEOUT_MS,
       contextWindow: DEFAULT_CCC_CONTEXT_WINDOW_TOKENS,
     },
-    antigravity: { enabled: false, defaultAgent: false, path: "agy" },
+    antigravity: { enabled: false, defaultAgent: false, path: "agy", model: ANTIGRAVITY_DEFAULT_MODEL, alternativeModel: ANTIGRAVITY_DEFAULT_ALTERNATIVE },
     dsh: {
       enabled: false,
       defaultAgent: false,
@@ -647,7 +651,7 @@ function loadConfig(): AppConfig {
       compactionTimeoutMs?: unknown;
       contextWindow?: unknown;
     };
-    antigravity?: { enabled?: unknown; defaultAgent?: unknown; path?: unknown; model?: unknown; effort?: unknown };
+    antigravity?: { enabled?: unknown; defaultAgent?: unknown; path?: unknown; model?: unknown; alternativeModel?: unknown; effort?: unknown };
     dsh?: {
       enabled?: unknown;
       defaultAgent?: unknown;
@@ -861,7 +865,7 @@ function loadConfig(): AppConfig {
       enabled: antigravityEnabled,
       defaultAgent: defaultTool === "antigravity",
       path: normalizeOptionalConfigField(antigravityRaw.path, { label: "antigravity.path" }) || "agy",
-      model: normalizeOptionalConfigField(antigravityRaw.model, { label: "antigravity.model" }),
+      ...normalizeAntigravityModels(antigravityRaw),
       effort: normalizeOptionalConfigField(antigravityRaw.effort, { label: "antigravity.effort" }).toLowerCase(),
     },
     dsh: {
