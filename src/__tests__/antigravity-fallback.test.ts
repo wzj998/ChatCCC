@@ -29,7 +29,7 @@ describe("Fail-closed admission error classification",()=>{
   it.each([{status:429},{statusCode:503},{code:529},{data:{status:"429"}},{message:"rpc code=RESOURCE_EXHAUSTED quota exceeded"},{message:"HTTP 503 service unavailable"},{message:"model_unavailable capacity exhausted"}])("accepts explicit admission rejection %j",error=>{
     expect(isAntigravityAdmissionFailure(error)).toBe(true);
   });
-  it.each([{message:"request timed out, HTTP 503"},{name:"AbortError",status:429},{name:"CanceledError",status:429},{name:"TimeoutError",status:503},{message:"UNAUTHENTICATED quota exhausted"},{status:403,message:"quota exceeded"},{message:"invalid request RESOURCE_EXHAUSTED"},{message:"permission denied 503"},{message:"model not found"},{message:"ECONNRESET"},{message:"socket hang up"},{message:"request id 429 needs review"},{message:"context length exceeded"},null,"429"])("never retries ambiguous/terminal failure %j",error=>{
+  it.each([{message:"request timed out, HTTP 503"},{name:"AbortError",status:429},{name:"CanceledError",status:429},{name:"TimeoutError",status:503},{message:"UNAUTHENTICATED quota exhausted"},{status:403,message:"quota exceeded"},{message:"invalid request RESOURCE_EXHAUSTED"},{message:"permission denied 503"},{message:"model not found"},{message:"ECONNRESET"},{message:"socket hang up"},{message:"request id 429 needs review"},{message:"context length exceeded"},{status:408,message:"service unavailable"},{status:504,message:"service unavailable"},{status:502,message:"overloaded"},null,"429"])("never retries ambiguous/terminal failure %j",error=>{
     expect(isAntigravityAdmissionFailure(error)).toBe(false);
   });
 });
