@@ -6,6 +6,7 @@ export function cliProcessOptions(platform: NodeJS.Platform = process.platform) 
 
 interface Owner {
   stopping: boolean;
+  releaseExited(): void;
   stop(): Promise<void>;
 }
 const owners = new Map<string, Owner>();
@@ -26,6 +27,11 @@ export function ownCliProcess(sessionId: string, pid: number | undefined): Owner
   let finished = false;
   const owner: Owner = {
     stopping: false,
+    // A child exit event proves this PID no longer belongs to us. Do not kill a recycled PID.
+    releaseExited() {
+      finished = true;
+      if (owners.get(sessionId) === owner) owners.delete(sessionId);
+    },
     stop() {
       if (finished) return Promise.resolve();
       if (pending) return pending;

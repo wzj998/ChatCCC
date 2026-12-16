@@ -197,6 +197,30 @@ export function forgetChatPlatform(chatId: string): void {
   chatPlatformMap.delete(chatId);
 }
 
+// Retain only the original destination. Never route an idle event to a newly selected group.
+const unconfirmedAntiInput=new Map<string,QueuedMessage[]>();
+function holdUnconfirmedInput(id:string,item:QueuedMessage,p:PlatformAdapter){
+  const list=unconfirmedAntiInput.get(id)??[];
+  list.push(item);unconfirmedAntiInput.set(id,list);
+  void p.sendText(item.chatId,"追加消息的接收状态未知，未自动重放。请核对原任务后使用 /anti retry 重发，或 /anti discard 放弃。待确认消息仅保留至服务退出。").catch(()=>{});
+}
+export function takeUnconfirmedAntiInput(id:string,chatId:string,openId:string){
+  const list=unconfirmedAntiInput.get(id);
+  if(!list)return;
+  const index=list.findIndex(item=>item.chatId===chatId&&item.openId===openId);
+  if(index<0)return;
+  const [item]=list.splice(index,1);
+  if(!list.length)unconfirmedAntiInput.delete(id);
+  return item;
+}
+export function backgroundNoticeFor(chatId:string) {
+  return async (id:string,message:string) => {
+    if (!getChatsForSession(id).includes(chatId) || sessionInfoMap.get(chatId)?.sessionId !== id) return;
+    const p=platformForChat(chatId);
+    if(p && await p.sendText(chatId,message)===false)throw new Error("Anti notice rejected");
+  };
+}
+
 function platformForChat(chatId: string): PlatformAdapter | null {
   return chatPlatformMap.get(chatId) ?? platformRef;
 }
@@ -589,6 +613,7 @@ export function resetState(): void {
   }
   chatSessionMap.clear();
   sessionInfoMap.clear();
+  unconfirmedAntiInput.clear();
   clearFeishuMessageLedgerMemory();
   lastMsgTimestamps.clear();
   chatPlatformMap.clear();
@@ -1885,7 +1910,7 @@ export async function runAgentSession(
       // 预约先于 abort/收尾建立，isSessionRunning 会在整个交接窗口保持 true，
       // 因此恰好到达的用户消息只能排队，绝不可能抢在恢复 prompt 前。
       // 若当前已经是恢复轮，则不再预约第三轮。
-      if (!current.autoRecovery && !options.managedGoal && !nativeGoalTurn) {
+      if (!current.autoRecovery && !options.managedGoal && !nativeGoalTurn && !(tool==="antigravity" && config.antigravity?.keepAlive!==false)) {
         reserveAutoRecovery(sessionId);
       }
       current.autoEnded = true;
@@ -1953,11 +1978,26 @@ export async function runAgentSession(
       ...(tool === "codex" && options.codexGoal ? { codexGoal: options.codexGoal } : {}),
       ...(tool === "antigravity" && options.nativeGoal ? { nativeGoal: options.nativeGoal } : {}),
       ...(tool === "antigravity" ? { onNativeGoalMode: () => { nativeGoalTurn = true; } } : {}),
+      ...(tool==="antigravity" ? {
+        antiIdentity:options.initiatorOpenId ? JSON.stringify([platform.kind,options.initiatorOpenId]) : undefined,
+        onBackgroundNotice:backgroundNoticeFor(_chatId),
+        onInjectionUncertain:()=>{
+          // A disconnected server may have executed the request. Hold it outside the
+          // auto-consumed queue; the sender must choose whether to resend.
+          const item=injectionState.lastShifted;
+          injectionState.lastShifted=null;
+          if(item)holdUnconfirmedInput(sessionId,item,platform);
+        },
+      } : {}),
       onProcessStart: (processInfo) => {
+        // Resident PIDs are owned and monitored by the ACP pool. In particular they
+        // must never reach /stop, stop-stuck, or the prompt resource killer.
+        if(processInfo.resident)return;
         startPromptProcessMonitor(sessionId, processInfo);
         if (processInfo.pid !== undefined) registerProcess(processInfo.pid, sessionId);
       },
       onProcessExit: (exitInfo) => {
+        if(exitInfo.resident)return;
         clearPromptProcessMonitor(sessionId);
         if (exitInfo.pid !== undefined) unregisterProcess(exitInfo.pid);
       },
@@ -1970,6 +2010,12 @@ export async function runAgentSession(
       drainInput: tool === "ccc" || tool === "codex" || tool === "antigravity" ? () => {
         const injected = shiftInjection(sessionId);
         if (!injected) return undefined;
+        if (tool === "antigravity" && (injected.chatId !== _chatId ||
+            (options.initiatorOpenId && injected.openId !== options.initiatorOpenId))) {
+          // Different senders must run in their own permission and authentication scope.
+          unshiftInjection(sessionId,injected);
+          return undefined;
+        }
         injectionState.lastShifted = injected;
         // 与首次消息保持一致的结构化包装；imSkillsPrompt 已在首次消息中，
         // 此处不重复注入，避免多轮注入导致上下文膨胀。
@@ -2085,7 +2131,8 @@ export async function runAgentSession(
     cleanupFailed = (streamErr as { code?: string })?.code === "PROCESS_CLEANUP_FAILED";
     if (cleanupFailed) cancelAutoRecoveryReservation(sessionId);
     streamTerminalError = classifyTerminalError(streamErr);
-    console.error(`[${ts()}] [STREAM] Error in stream loop for ${sessionId}: ${(streamErr as Error).message}`);
+    if(tool==="antigravity")console.error("[Anti] ACP 请求异常，详情已从运行日志隐去");
+    else console.error(`[${ts()}] [STREAM] Error in stream loop for ${sessionId}: ${(streamErr as Error).message}`);
   } finally {
     // 标记 prompt 结束
     resourceMonitor.off("stuck", onResourceStuck);
@@ -2205,7 +2252,10 @@ export async function runAgentSession(
       }
       const active1 = getLastActiveChat(sessionId) ?? finalizationChatIds[0];
       if (active1) {
-        await platform.sendText(active1, "会话已停止。").catch(() => {});
+        const stoppedNotice = tool==="antigravity" && config.antigravity?.keepAlive!==false
+          ? "已请求停止当前回答；未关闭常驻进程。CLI 仍可能正在收尾，后台任务请另行核对。"
+          : "会话已停止。";
+        await platform.sendText(active1, stoppedNotice).catch(() => {});
         setSessionChatAvatar(platform, active1, tool, "idle", sessionId, nextTurnCount).catch(() => {});
       }
       console.log(`[${ts()}] Session ${sessionId} stopped (content chunks: ${state.chunkCount})`);
@@ -2390,7 +2440,7 @@ export async function runAgentSession(
       if (preservedChat && preservedChat !== queued.chatId) {
         setQueuePreservedChat(sessionId, preservedChat);
       }
-      console.log(`[${ts()}] [QUEUE] Consuming queued message for session ${sessionId}: "${queued.text.slice(0, 50)}"`);
+      console.log(`[${ts()}] [QUEUE] Consuming queued message for session ${sessionId}`);
       // setTimeout 而非 setImmediate：给 display loop 的 setInterval
       // 足够时间读到最终状态并终结旧卡片，避免新轮更新旧卡片。
       setTimeout(() => {

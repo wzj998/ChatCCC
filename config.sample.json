@@ -23,7 +23,11 @@
     "defaultAgent": false,
     "path": "agy",
     "model": "gemini-4-neon",
-    "alternativeModel": "gemini-4-carbon"
+    "alternativeModel": "gemini-4-carbon",
+    "keepAlive": true,
+    "idleTimeoutMinutes": 60,
+    "preserveBackgroundTasks": true,
+    "maxIdleSessions": 5
   },
   "rawStreamLogs": {
     "claude": {
