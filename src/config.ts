@@ -165,10 +165,6 @@ export interface CccConfig {
 }
 
 export interface AntigravityConfig {
-  keepAlive?: boolean;
-  idleTimeoutMinutes?: number;
-  maxIdleSessions?: number;
-  preserveBackgroundTasks?: boolean;
   enabled: boolean;
   defaultAgent: boolean;
   path: string;
@@ -504,17 +500,6 @@ function normalizeCursorOnDemandMonthlyBudget(raw: unknown): number {
   return Number.isFinite(value) && value > 0 ? value : 500;
 }
 
-export function normalizeAntiResidentPolicy(raw: {keepAlive?:unknown;idleTimeoutMinutes?:unknown;maxIdleSessions?:unknown;preserveBackgroundTasks?:unknown}) {
-  const integer=(value:unknown,min:number,max:number,fallback:number)=>
-    typeof value==="number" && Number.isSafeInteger(value) && value>=min && value<=max ? value : fallback;
-  return {
-    keepAlive:raw.keepAlive!==false,
-    idleTimeoutMinutes:integer(raw.idleTimeoutMinutes,1,10080,60),
-    maxIdleSessions:integer(raw.maxIdleSessions,0,100,5),
-    preserveBackgroundTasks:raw.preserveBackgroundTasks!==false,
-  };
-}
-
 function normalizePositiveInteger(raw: unknown, fallback: number): number {
   const value = typeof raw === "string" ? Number(raw.trim()) : Number(raw);
   return Number.isInteger(value) && value > 0 ? value : fallback;
@@ -585,7 +570,7 @@ function loadConfig(): AppConfig {
       compactionTimeoutMs: DEFAULT_CCC_COMPACTION_TIMEOUT_MS,
       contextWindow: DEFAULT_CCC_CONTEXT_WINDOW_TOKENS,
     },
-    antigravity: { ...normalizeAntiResidentPolicy({}), enabled: false, defaultAgent: false, path: "agy", model: ANTIGRAVITY_DEFAULT_MODEL, alternativeModel: ANTIGRAVITY_DEFAULT_ALTERNATIVE },
+    antigravity: { enabled: false, defaultAgent: false, path: "agy", model: ANTIGRAVITY_DEFAULT_MODEL, alternativeModel: ANTIGRAVITY_DEFAULT_ALTERNATIVE },
     dsh: {
       enabled: false,
       defaultAgent: false,
@@ -666,7 +651,7 @@ function loadConfig(): AppConfig {
       compactionTimeoutMs?: unknown;
       contextWindow?: unknown;
     };
-    antigravity?: { keepAlive?: unknown; idleTimeoutMinutes?: unknown; preserveBackgroundTasks?: unknown; maxIdleSessions?: unknown; enabled?: unknown; defaultAgent?: unknown; path?: unknown; model?: unknown; alternativeModel?: unknown; effort?: unknown };
+    antigravity?: { enabled?: unknown; defaultAgent?: unknown; path?: unknown; model?: unknown; alternativeModel?: unknown; effort?: unknown };
     dsh?: {
       enabled?: unknown;
       defaultAgent?: unknown;
@@ -881,7 +866,6 @@ function loadConfig(): AppConfig {
       defaultAgent: defaultTool === "antigravity",
       path: normalizeOptionalConfigField(antigravityRaw.path, { label: "antigravity.path" }) || "agy",
       ...normalizeAntigravityModels(antigravityRaw),
-      ...normalizeAntiResidentPolicy(antigravityRaw),
       effort: normalizeOptionalConfigField(antigravityRaw.effort, { label: "antigravity.effort" }).toLowerCase(),
     },
     dsh: {

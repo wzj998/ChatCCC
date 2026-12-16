@@ -1,4 +1,3 @@
-import { shutdownAntiResidents } from "./adapters/anti-shutdown.ts";
 /**
  * ChatCCC — Feishu Bot Bridge for AI Coding Tools (TypeScript)
  * =================================================================
@@ -586,7 +585,7 @@ async function startBotServiceCore(): Promise<void> {
         }
       } catch { /* ignore */ }
     });
-    ws.on("close", async () => { console.log("[WS] Local relay disconnected"); await shutdownAntiResidents(); exitWithStartupTrace(0, "local_relay_disconnected"); });
+    ws.on("close", () => { console.log("[WS] Local relay disconnected"); exitWithStartupTrace(0, "local_relay_disconnected"); });
     ws.on("error", (err: Error) => {
       if (!localRelayOpened) {
         console.error(`[启动 6/7] 失败：无法连接本地中继。`);
@@ -1115,23 +1114,21 @@ function installShutdownHandlers(
   httpServer: Server,
   serviceLifecycle: ReturnType<typeof createServiceLifecycleGuard>,
 ): void {
-  process.on("SIGINT", async () => {
+  process.on("SIGINT", () => {
     console.log("\nShutting down...");
     serviceLifecycle.beginShutdown("SIGINT");
     feishuConnection?.stop();
     wechatSignal.stopped = true;
     stopChromeDevtoolsGuard();
     httpServer.close();
-    await shutdownAntiResidents();
     exitWithStartupTrace(0, "SIGINT");
   });
-  process.on("SIGTERM", async () => {
+  process.on("SIGTERM", () => {
     serviceLifecycle.beginShutdown("SIGTERM");
     feishuConnection?.stop();
     wechatSignal.stopped = true;
     stopChromeDevtoolsGuard();
     httpServer.close();
-    await shutdownAntiResidents();
     exitWithStartupTrace(0, "SIGTERM");
   });
 }

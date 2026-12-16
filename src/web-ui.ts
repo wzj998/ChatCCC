@@ -1,4 +1,3 @@
-import { shutdownAntiResidents } from "./adapters/anti-shutdown.ts";
 // =============================================================================
 // web-ui.ts — Setup Wizard & Management Dashboard HTTP Server
 // =============================================================================
@@ -683,7 +682,6 @@ async function handleStopService(req: IncomingMessage, res: ServerResponse): Pro
 async function handleRestartService(_req: IncomingMessage, res: ServerResponse): Promise<void> {
   jsonReply(res, 200, { ok: true, message: "Restarting..." });
   scheduleRestart();
-  await shutdownAntiResidents();
   exitWithStartupTrace(0, "web_restart");
 }
 
