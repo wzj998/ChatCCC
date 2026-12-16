@@ -5,6 +5,9 @@ interface SteeringOptions {
   rejected: () => void;
   ended: () => void;
   finishTimeoutMs?: number;
+  /** In resident mode a timeout is NOT evidence that ACP rejected a message. */
+  onPending?: () => void;
+  uncertain?: () => void;
 }
 
 /** One borrowed queue item at a time; acknowledgement belongs to the UI consumer. */
@@ -32,36 +35,62 @@ export function startAntigravitySteering(options: SteeringOptions) {
     // A /plan or /ask arriving during ordinary execution must become a fresh
     // read-only turn, not silently inherit the running turn's permissions.
     const original = /\[User message\]\n([\s\S]*?)\n\[\/User message\]/.exec(input)?.[1] ?? input;
-    const readOnly = /^\/(plan|ask)(?:\s|$)/.test(original.trimStart());
-    void Promise.resolve().then(() => {
-      if (readOnly) throw new Error("Read-only input requires a new turn");
-      return options.send(input, controller.signal);
-    }).then(() => {
-      if (stopped) throw new Error("Steering stopped before acknowledgement");
-      receiptPending = true;
-      options.accepted(input);
-    }).catch(() => {
-      failed = true;
-      options.rejected();
-    }).finally(() => {
-      pending = false;
-      finishIfIdle();
-    });
+    const readOnly = /^\/(plan|ask)(?:\s|$)/i.test(original.trimStart());
+    let submitted = false;
+    void Promise.resolve()
+      .then(() => {
+        if (readOnly) throw new Error("Read-only input requires a new turn");
+        if (stopped) throw new Error("Stopped before submission");
+        submitted = true;
+        return options.send(input, controller.signal);
+      })
+      .then(() => {
+        // Do not requeue an acknowledged message even if the consumer stopped.
+        if (stopped) return;
+        receiptPending = true;
+        options.accepted(input);
+      })
+      .catch((error: unknown) => {
+        failed = true;
+        const code = (error as { code?: unknown })?.code;
+        const explicitRejection =
+          [-32600, -32601, -32602].includes(Number(code)) ||
+          (code === -32000 &&
+            /cannot steer|not accepted|no active (?:turn|prompt)|not running/i.test(
+              String((error as { message?: unknown })?.message ?? ""),
+            ));
+        if (submitted && options.uncertain && !explicitRejection) options.uncertain();
+        else options.rejected();
+      })
+      .finally(() => {
+        pending = false;
+        finishIfIdle();
+      });
   };
   const timer = setInterval(poll, 100);
   timer.unref?.();
   return {
-    acknowledged() { receiptPending = false; },
+    acknowledged() {
+      receiptPending = false;
+    },
     finish() {
       finished = true;
       clearInterval(timer);
       if (pending) {
-        // Bound cleanup only after the original turn has actually ended.
-        finishTimer = setTimeout(() => controller.abort(), options.finishTimeoutMs ?? 10_000);
+        // Resident sessions keep the borrowed input in flight for late receipts.
+        finishTimer = setTimeout(
+          () => (options.onPending ? options.onPending() : controller.abort()),
+          options.finishTimeoutMs ?? 10_000,
+        );
         finishTimer.unref?.();
       }
       finishIfIdle();
     },
-    stop() { stopped = true; clearInterval(timer); if (finishTimer) clearTimeout(finishTimer); controller.abort(); },
+    stop() {
+      stopped = true;
+      clearInterval(timer);
+      if (finishTimer) clearTimeout(finishTimer);
+      controller.abort();
+    },
   };
 }

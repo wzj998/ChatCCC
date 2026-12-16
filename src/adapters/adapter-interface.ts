@@ -153,6 +153,7 @@ export interface SessionInfo {
 }
 
 export interface ToolProcessInfo {
+  resident?: boolean;
   /** Root PID returned by child_process.spawn. With shell:true this is the shell wrapper PID. */
   pid: number;
 }
@@ -186,6 +187,10 @@ export interface ToolPromptOptions {
    * turn completes instead of silently dropping it.
    */
   onInjectionRejected?: () => void;
+  /** Do not replay a submitted message when ACP loses an acknowledgement. */
+  onInjectionUncertain?: () => void;
+  antiIdentity?: string;
+  onBackgroundNotice?: (id:string, message:string) => void | Promise<void>;
 }
 
 // ---------------------------------------------------------------------------

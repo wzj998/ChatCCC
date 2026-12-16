@@ -1,3 +1,5 @@
+import { antiResidents } from "./adapters/antigravity-adapter.ts";
+import { shutdownAntiResidents } from "./adapters/anti-shutdown.ts";
 /**
  * orchestrator.ts — 平台无关的消息命令处理
  *
@@ -69,6 +71,7 @@ import {
 import {
   clearSessionModelOverride,
   clearSessionEffortOverride,
+  takeUnconfirmedAntiInput,
   getSessionStatus,
   getAllSessionsStatus,
   initClaudeSession,
@@ -878,6 +881,7 @@ async function exitForExternalSelfUpdate(): Promise<boolean> {
   child.unref();
   fileLog.flush();
   appendStartupTrace("update: parent exit for external helper", { childPid: child.pid });
+  await shutdownAntiResidents();
   exitWithStartupTrace(0, "update_handoff");
 }
 
@@ -1125,7 +1129,7 @@ export function configureSafeMaintenanceRuntime(platforms: PlatformAdapter[]): v
       return {
         ...sessions,
         activeEngineIds: engineManager.getActiveInstallIds(),
-        activeWorkLabels: [],
+        activeWorkLabels: antiResidents.maintenanceLabels(),
       };
     },
     execute(kind) {
@@ -1164,6 +1168,7 @@ async function executeSafeRestart(): Promise<boolean> {
   const shouldExit = await decideRestartParentExit(child, RESTART_CHILD_READY_MS);
   if (!shouldExit) return false;
   appendStartupTrace("safe-maintenance: restart parent exit", { childPid: child.pid });
+  await shutdownAntiResidents();
   exitWithStartupTrace(0, "safe_restart_handoff");
 }
 
@@ -1340,7 +1345,7 @@ async function handleCommandInternal(
   }
 
   const maintenanceAllowedCommands = new Set([
-    "/stop", "/cancel", "/state", "/sessions", "/usage", "/safestatus", "/cancelsf", "/restart", "/restartsf", "/update", "/updatesf", "/reload", "/help",
+    "/stop", "/anti close", "/cancel", "/state", "/sessions", "/usage", "/safestatus", "/cancelsf", "/restart", "/restartsf", "/update", "/updatesf", "/reload", "/help",
     "/pin", "/unpin", "/archive", "/unarchive", "/goal", "/goal pause", "/goal clear",
   ]);
   const maintenancePresentationCommand = normalizedCommandText.startsWith("/rename ")
@@ -1397,9 +1402,10 @@ async function handleCommandInternal(
 
     // 只有替代进程通过 IPC 明确完成预检才退出父进程；超时或早退时父进程
     // 继续服务，并保留替代进程 stderr 日志供排查。
-    void decideRestartParentExit(child, RESTART_CHILD_READY_MS).then((shouldExit) => {
+    void decideRestartParentExit(child, RESTART_CHILD_READY_MS).then(async (shouldExit) => {
       if (!shouldExit) return;
       appendStartupTrace("restart: parent exit", { childPid: child.pid });
+      await shutdownAntiResidents();
       exitWithStartupTrace(0, "restart_handoff");
     });
     return;
@@ -2175,6 +2181,22 @@ async function handleCommandInternal(
       }
     }
 
+    if (descriptionTool==="antigravity" && isCommandText && textLower==="/anti close") {
+      stopSession(sessionId);
+      try {
+        await getAdapterForTool(descriptionTool,sessionId).closeSession(sessionId);
+        await platform.sendText(chatId,"已关闭该 Anti 会话的常驻进程；后台任务可能已终止。历史记录保留。");
+      } catch { await platform.sendText(chatId,"未确认常驻进程退出，请检查任务后重试。"); }
+      return;
+    }
+    if (descriptionTool==="antigravity" && isCommandText && (textLower==="/anti retry" || textLower==="/anti discard")) {
+      if(isSessionRunning(sessionId)){await platform.sendText(chatId,"请等待本轮结束后再处理未确认消息。");return;}
+      const item=takeUnconfirmedAntiInput(sessionId,chatId,openId);
+      if(!item){await platform.sendText(chatId,"没有可处理的未确认追加消息。");return;}
+      if(textLower==="/anti discard"){await platform.sendText(chatId,"已放弃未确认的追加消息。");return;}
+      await runAgentSession(sessionId,item.text,platform,chatId,msgTimestamp,descriptionTool,tid,{initiatorOpenId:openId});
+      return;
+    }
     if (isCommandText && textLower === "/stop") {
       logTrace(tid, "BRANCH", { cmd: "/stop" });
       if (isManagedGoalTool(descriptionTool)) {

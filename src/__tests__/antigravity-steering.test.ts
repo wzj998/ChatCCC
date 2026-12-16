@@ -50,3 +50,32 @@ describe("Antigravity steering pump", () => {
     expect(x.rejected).toHaveBeenCalledTimes(1);expect(x.send).toHaveBeenCalledTimes(1);expect(x.accepted).not.toHaveBeenCalled();
   });
 });
+
+describe("resident steering receipts",()=>{
+  it("keeps a late acknowledgement on its original connection beyond the old deadline",async()=>{
+    vi.useFakeTimers();
+    let ack!:()=>void;let signal!:AbortSignal;
+    const emit=vi.fn(),reject=vi.fn(),pending=vi.fn(),end=vi.fn();
+    const pump=startAntigravitySteering({drain:()=>"once",send:(_,s)=>{signal=s;return new Promise<void>(r=>ack=r);},
+      accepted:emit,rejected:reject,onPending:pending,ended:end});
+    await vi.advanceTimersByTimeAsync(100);pump.finish();await vi.advanceTimersByTimeAsync(30_000);
+    expect(pending).toHaveBeenCalledOnce();expect(end).not.toHaveBeenCalled();expect(signal.aborted).toBe(false);
+    ack();await vi.advanceTimersByTimeAsync(0);expect(emit).toHaveBeenCalledOnce();
+    expect(reject).not.toHaveBeenCalled();expect(end).toHaveBeenCalledOnce();pump.stop();
+  });
+  it.each([true,false])("separates explicit rejection from unknown delivery (%s)",async explicit=>{
+    vi.useFakeTimers();const rejected=vi.fn(),uncertain=vi.fn();
+    const pump=startAntigravitySteering({drain:()=>"message",send:async()=>{throw explicit?{code:-32000,message:"Cannot steer"}:Error("disconnect");},
+      accepted:vi.fn(),rejected,uncertain,ended:vi.fn()});
+    await vi.advanceTimersByTimeAsync(400);pump.finish();pump.stop();
+    expect(rejected).toHaveBeenCalledTimes(explicit?1:0);expect(uncertain).toHaveBeenCalledTimes(explicit?0:1);
+  });
+});
+
+it("holds an ambiguous server failure instead of replaying an input with side effects",async()=>{
+  vi.useFakeTimers();const rejected=vi.fn(),uncertain=vi.fn();
+  const pump=startAntigravitySteering({drain:()=>"work",send:async()=>{throw {code:-32000,message:"server disconnected"};},
+    accepted:vi.fn(),rejected,uncertain,ended:vi.fn()});
+  await vi.advanceTimersByTimeAsync(300);pump.finish();pump.stop();
+  expect(uncertain).toHaveBeenCalledOnce();expect(rejected).not.toHaveBeenCalled();
+});
