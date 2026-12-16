@@ -72,7 +72,7 @@ describe("Antigravity ACP adapter", () => {
     });
 
     const store = { get: vi.fn(), set: vi.fn() };
-    const adapter = createAntigravityAdapter({ keepAlive: false,  enabled: true, store });
+    const adapter = createAntigravityAdapter({ enabled: true, store });
     const cwd = process.cwd();
     const { sessionId } = await adapter.createSession(cwd);
     const input = readOnly ? "/plan Say hi" : "Say hi";
@@ -122,7 +122,7 @@ describe("Antigravity same-connection steering", () => {
       return proc;
     });
     const store={get:vi.fn(),set:vi.fn()};
-    const a=createAntigravityAdapter({ keepAlive: false, enabled:true,store});
+    const a=createAntigravityAdapter({enabled:true,store});
     const sid=(await a.createSession(process.cwd())).sessionId;
     const drain=vi.fn().mockReturnValueOnce("followup").mockReturnValue(undefined);
     const rejected=vi.fn(),events:any[]=[];
@@ -157,7 +157,7 @@ describe("Antigravity explicit model and thinking level",()=>{
    });return Object.assign(new PassThrough(),{stdin,stdout,stderr});
   });
   const store={get:vi.fn(),set:vi.fn()};
-  const a=createAntigravityAdapter({ keepAlive: false, enabled:true,model:invalid?"unknown-model":"gemini-4-neon",effort:"high",store});
+  const a=createAntigravityAdapter({enabled:true,model:invalid?"unknown-model":"gemini-4-neon",effort:"high",store});
   if(invalid) {
     await expect(a.createSession(process.cwd())).rejects.toThrow("所选配置");
     expect(requests.some(x=>x.method==="session/prompt")).toBe(false);
@@ -191,7 +191,7 @@ describe("Antigravity native Goal wire integration", () => {
       return Object.assign(new PassThrough(),{stdin,stdout,stderr});
     });
     const goalStore=persistenceFailure?{...goals,setStatus:()=>{throw new Error("goal disk failure");}}:goals;
-    const adapter=createAntigravityAdapter({ keepAlive: false, enabled:true,store:{get:vi.fn(),set:vi.fn()},goalStore});
+    const adapter=createAntigravityAdapter({enabled:true,store:{get:vi.fn(),set:vi.fn()},goalStore});
     if(cancelled)goals.begin("goal-test","old task");
     return {adapter,goals,requests,clean:()=>rmSync(dir,{recursive:true,force:true})};
   }
@@ -270,7 +270,7 @@ describe("Native Goal cancellation acknowledgement",()=>{
       });return Object.assign(new PassThrough(),{stdin,stdout,stderr});
     });
     try{
-      const adapter=createAntigravityAdapter({ keepAlive: false, enabled:true,store:{get:vi.fn(),set:vi.fn()},goalStore:goals});
+      const adapter=createAntigravityAdapter({enabled:true,store:{get:vi.fn(),set:vi.fn()},goalStore:goals});
       const rejected=vi.fn(),drain=vi.fn().mockReturnValueOnce("Stop and cancel the current goal.").mockReturnValue(undefined);
       for await(const _ of adapter.prompt("live-goal","wrapped task",process.cwd(),undefined,{nativeGoal:{action:"start",objective:"wait for cancel"},drainInput:drain,onInjectionRejected:rejected})){}
       expect(requests.filter(x=>x.method==="session/prompt")).toHaveLength(2);
@@ -300,7 +300,7 @@ describe("Antigravity configured alternative",()=>{
       });return Object.assign(new PassThrough(),{stdin,stdout,stderr});
     });
     vi.stubEnv("GEMINI_API_KEY","");
-    const a=createAntigravityAdapter({ keepAlive: false, enabled:true,model:"gemini-4-neon",alternativeModel:"gemini-4-carbon",effort:"high",store});
+    const a=createAntigravityAdapter({enabled:true,model:"gemini-4-neon",alternativeModel:"gemini-4-carbon",effort:"high",store});
     const blocks:any[]=[];let error:unknown;
     try{for await(const m of a.prompt("fallback-test","do work",process.cwd()))blocks.push(...m.blocks);}catch(e){error=e;}
     expect(error).toBeUndefined();expect(attempts).toBe(2);
@@ -358,7 +358,7 @@ describe("Antigravity safe fallback boundaries",()=>{
       });return Object.assign(new PassThrough(),{stdin,stdout,stderr});
     });
     vi.stubEnv("GEMINI_API_KEY","");
-    const adapter=createAntigravityAdapter({ keepAlive: false, enabled:true,model:primary,alternativeModel:alternative,effort:"high",goalStore:goals,store:{get:vi.fn(),set:vi.fn()}});
+    const adapter=createAntigravityAdapter({enabled:true,model:primary,alternativeModel:alternative,effort:"high",goalStore:goals,store:{get:vi.fn(),set:vi.fn()}});
     return{adapter,prompts,settings,goals,controller,clean:()=>rmSync(dir,{recursive:true,force:true})};
   }
   it.each(["tool","text","thinking"])("never replays after %s progress, even if the RPC then reports quota exhaustion",async before=>{

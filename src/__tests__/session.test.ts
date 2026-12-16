@@ -106,7 +106,6 @@ import {
   processedMessages,
   MAX_PROCESSED,
   resetState,
-  backgroundNoticeFor,
   getSessionStatus,
   getAllSessionsStatus,
   recordSessionRegistry,
@@ -988,24 +987,6 @@ describe("runAgentSession periodic avatar refresh", () => {
     resetBindingState();
     vi.useRealTimers();
     if (registryFile) await rm(dirname(registryFile), { recursive: true, force: true });
-  });
-
-  it("never registers a resident Anti PID as a turn-owned kill target",async()=>{
-    const platform=mockPlatform("feishu"),sid="resident-stop-sid",chat="resident-stop-chat";
-    setSessionPlatform(platform);bindChatToSession(sid,chat);recordLastActiveChat(sid,chat);
-    const a=mockAdapter(id=>({sessionId:id,cwd:"/tmp"}));
-    a.prompt=async function* (_id,_text,_cwd,signal,options){
-      options?.onProcessStart?.({pid:912345,resident:true});
-      yield {type:"assistant",blocks:[{type:"text",text:"working"}]};
-      await new Promise<void>(resolve=>signal?.addEventListener("abort",()=>resolve(),{once:true}));
-      options?.onProcessExit?.({pid:912345,resident:true});
-    };
-    _setAdapterForToolForTest("antigravity",a);
-    const pending=runAgentSession(sid,"work",platform,chat,Date.now(),"antigravity");
-    await vi.waitFor(()=>expect(platform.setChatAvatar).toHaveBeenCalled());
-    expect(activePrompts.get(sid)?.processPid).toBeUndefined();
-    stopSession(sid);await pending;
-    expect(killProcessTreeMock).not.toHaveBeenCalledWith(912345);
   });
 
   it.each(["codex", "cursor", "claude", "ccc", "antigravity"])(
@@ -2539,21 +2520,6 @@ describe("Avatar session and turn guards", () => {
     const guard = createSessionAvatarGuard("guard-chat", "old-session", "idle");
     expect(guard()).toBe(true);
     unbindChatFromSession("old-session", "guard-chat"); expect(guard()).toBe(false);
-  });
-});
-
-describe("Antigravity background notification routing",()=>{
-  afterEach(()=>{resetBindingState();resetState();});
-  it("only notifies the original bound chat, never the newest active chat or a rebound chat",async()=>{
-    const a=mockPlatform("a"),b=mockPlatform("b");
-    for(const [id,platform] of [["a",a],["b",b]] as const){
-      bindChatToSession("sid",id);recordChatPlatform(id,platform);
-      mockSessionInfo(id,{sessionId:"sid",tool:"antigravity"});
-    }
-    recordLastActiveChat("sid","b");
-    const notify=backgroundNoticeFor("a");
-    await notify("sid","done");expect(a.sendText).toHaveBeenCalledWith("a","done");expect(b.sendText).not.toHaveBeenCalled();
-    unbindChatFromSession("sid","a");await notify("sid","late");expect(a.sendText).toHaveBeenCalledTimes(1);
   });
 });
 

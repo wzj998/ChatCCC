@@ -1581,18 +1581,6 @@ describe("handleCommand WeChat processing ack", () => {
     expect(helpCard).toContain("CCC Agent");
   });
 
-  it("only explicitly closes the Anti process tree for /anti close, never for /stop", async () => {
-    const sid = "11111111-2222-4333-8444-555555555555";
-    const platform = mockPlatform("feishu");
-    platform.extractSessionInfo = vi.fn(() => ({sessionId:sid, tool:"antigravity"}));
-    const closeSession = vi.fn(async () => {});
-    _setAdapterForToolForTest("antigravity", {...mockAdapter(sid),closeSession});
-    await handleCommand(platform,"/stop","anti-close","ou-user",Date.now(),"group");
-    expect(closeSession).not.toHaveBeenCalled();
-    await handleCommand(platform,"/anti close","anti-close","ou-user",Date.now(),"group");
-    expect(closeSession).toHaveBeenCalledExactlyOnceWith(sid);
-  });
-
   it("routes Antigravity /goal into one native goal turn rather than the managed loop", async () => {
     const platform = mockPlatform("feishu");
     platform.getChatInfo = vi.fn(async () => ({ name: "Anti", description: "Antigravity Session: 11111111-1111-4111-8111-111111111111" }));
