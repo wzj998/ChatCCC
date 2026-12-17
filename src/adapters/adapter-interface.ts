@@ -161,6 +161,8 @@ export type CodexGoalStart = { action: "set"; objective: string } | { action: "r
 
 export interface ToolPromptOptions {
   codexGoal?: CodexGoalStart;
+  /** Provider-reported goal state; never infer success from assistant prose. */
+  onGoalStatus?: (status: string) => void;
   /** Antigravity native /goal; never the managed multi-turn loop. */
   nativeGoal?: import("../antigravity-goal.ts").AntigravityGoalAction;
   /** Native Goal owns continuation, including resumed ordinary turns. */

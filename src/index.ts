@@ -200,7 +200,7 @@ configureAgentTeamMainAgent(feishuPlatform);
 
 // 注册队列消费回调：session 生成完成后自动处理缓存消息
 setQueueConsumer((platform, msg) => {
-  handleCommand(platform, msg.text, msg.chatId, msg.openId, msg.msgTimestamp, msg.chatType, msg.traceId, undefined, true).catch(err =>
+  return handleCommand(platform, msg.text, msg.chatId, msg.openId, msg.msgTimestamp, msg.chatType, msg.traceId, undefined, true).catch(err =>
     console.error(`[${ts()}] Queue consume failed: ${(err as Error).message}`)
   );
 });

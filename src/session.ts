@@ -1,4 +1,7 @@
 import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { ThenQueue } from "./then-queue.ts";
+import { createManagedGoalRunner, isManagedGoalTool } from "./managed-goal.ts";
+import { beginSafeMaintenanceTrackedWork } from "./safe-maintenance.ts";
 import { dirname, join } from "node:path";
 
 import {
@@ -107,6 +110,7 @@ import {
   recordLastActiveChat,
   getLastActiveChat,
   pickDisplayChat,
+  hasQueuedMessage,
   dequeueMessage,
   consumeQueuedMessage,
   cancelQueuedMessage,
@@ -1066,10 +1070,15 @@ export async function removeSessionRegistryRecord(chatId: string): Promise<void>
 
 export function _setSessionRegistryFileForTest(filePath: string): void {
   sessionRegistryFile = filePath;
+  thenQueue = makeThenQueue(join(dirname(filePath),"then-queue"));
+  managedGoals = createManagedGoalRunner(join(dirname(filePath),"managed-goals"));
 }
 
 export function _resetSessionRegistryFileForTest(): void {
   sessionRegistryFile = SESSION_REGISTRY_FILE;
+  thenQueue = makeThenQueue(join(USER_DATA_DIR,"state","then-queue"));
+  managedGoals = createManagedGoalRunner(join(USER_DATA_DIR,"state","managed-goals"));
+  thenHandoffs.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -1543,6 +1552,8 @@ export async function resumeAndPrompt(
 // ---------------------------------------------------------------------------
 
 interface RunAgentSessionOptions {
+  thenTask?: boolean;
+  observeGoal?: (status:string)=>void;
   /** Managed Goal owns continuation and stops on an uncertain turn outcome. */
   managedGoal?: boolean;
   codexGoal?: CodexGoalStart;
@@ -1559,7 +1570,113 @@ interface RunAgentSessionOptions {
 
 export type SessionRunOutcome = "busy" | "done" | "stopped" | "error" | "auto_ended";
 
+// All agents use the same execution entry. /then never enters the injection queue
+// or the ChatCCC command router; its payload is a separate agent prompt.
+export let managedGoals = createManagedGoalRunner(join(USER_DATA_DIR, "state", "managed-goals"));
+const thenHandoffs = new Map<string, number>();
+function makeThenQueue(directory: string) {
+  return new ThenQueue(directory, {
+    blocked: ({ sessionId: id, tool }) =>
+      isSessionRunning(id) ||
+      thenHandoffs.has(id) ||
+      hasQueuedMessage(id) ||
+      hasPendingInjection(id) ||
+      (isManagedGoalTool(tool) && managedGoals.isRunning(id, tool)),
+    bound: ({ sessionId: id, tool, chatId, platform }) => {
+      const info = sessionInfoMap.get(chatId);
+      return (
+        info?.sessionId === id &&
+        info.tool === tool &&
+        getChatsForSession(id).includes(chatId) &&
+        (platformForChat(chatId)?.kind ?? "") === platform &&
+        platformForChat(chatId) !== null
+      );
+    },
+    run: async (origin, text) => {
+      const platform = platformForChat(origin.chatId);
+      if (!platform) return "error";
+      const release = beginSafeMaintenanceTrackedWork("then-task");
+      try {
+        return await runAgentSession(
+          origin.sessionId,
+          text,
+          platform,
+          origin.chatId,
+          Date.now(),
+          origin.tool,
+          undefined,
+          { initiatorOpenId: origin.openId, thenTask: true },
+        );
+      } finally {
+        release();
+      }
+    },
+    notify: async (origin, message) => {
+      const platform = platformForChat(origin.chatId);
+      if (platform && (platform.kind ?? "") === origin.platform)
+        await platform.sendText(origin.chatId, message);
+    },
+  });
+}
+export let thenQueue = makeThenQueue(join(USER_DATA_DIR, "state", "then-queue"));
+export function settleThenGoal(id: string, tool: string, complete: boolean) {
+  try {
+    thenQueue.goal(id, tool, complete);
+  } catch {
+    console.error("[then] Goal 状态保存失败，未继续调度");
+  }
+}
+export function pauseThen(id: string, tool: string, reason: string) {
+  try {
+    thenQueue.pause(id, tool, reason);
+  } catch {
+    console.error("[then] 暂停状态保存失败，已停止内存调度");
+  }
+}
+
 export async function runAgentSession(
+  sessionId: string,
+  userText: string,
+  platform: PlatformAdapter,
+  chatId: string,
+  msgTimestamp: number,
+  tool: string,
+  traceId?: string,
+  options: RunAgentSessionOptions = {},
+): Promise<SessionRunOutcome> {
+  let goalStatus: string | undefined = options.codexGoal || options.nativeGoal ? "unknown" : undefined;
+  let result: SessionRunOutcome = "error";
+  try {
+    if (goalStatus !== undefined) thenQueue.beginGoal(sessionId, tool);
+    result = await runSessionTurn(sessionId, userText, platform, chatId, msgTimestamp, tool, traceId, {
+      ...options,
+      observeGoal: (status) => {
+        goalStatus = status;
+        if (status === "active" || status === "unknown") thenQueue.beginGoal(sessionId, tool);
+      },
+    });
+    return result;
+  } finally {
+    if (!options.managedGoal && result !== "busy") {
+      if (result !== "done") {
+        if (!options.thenTask)
+          pauseThen(sessionId, tool, result === "stopped" ? "当前任务已停止。" : "当前任务异常或中断。");
+      } else if (goalStatus !== undefined) {
+        if (goalStatus === "cancelled") {
+          try {
+            thenQueue.clearGoal(sessionId, tool);
+          } catch {
+            pauseThen(sessionId, tool, "目标取消状态保存失败。");
+          }
+        } else settleThenGoal(sessionId, tool, goalStatus === "complete");
+      } else {
+        thenQueue.wake(sessionId, tool);
+      }
+    }
+  }
+}
+
+async function runSessionTurn(
   sessionId: string,
   userText: string,
   platform: PlatformAdapter,
@@ -1885,7 +2002,7 @@ export async function runAgentSession(
       // 预约先于 abort/收尾建立，isSessionRunning 会在整个交接窗口保持 true，
       // 因此恰好到达的用户消息只能排队，绝不可能抢在恢复 prompt 前。
       // 若当前已经是恢复轮，则不再预约第三轮。
-      if (!current.autoRecovery && !options.managedGoal && !nativeGoalTurn) {
+      if (!current.autoRecovery && !options.managedGoal && !nativeGoalTurn && !options.thenTask) {
         reserveAutoRecovery(sessionId);
       }
       current.autoEnded = true;
@@ -1952,7 +2069,8 @@ export async function runAgentSession(
     for await (const unifiedMsg of adapter.prompt(sessionId, userTextWithCapabilities, cwd, controller.signal, {
       ...(tool === "codex" && options.codexGoal ? { codexGoal: options.codexGoal } : {}),
       ...(tool === "antigravity" && options.nativeGoal ? { nativeGoal: options.nativeGoal } : {}),
-      ...(tool === "antigravity" ? { onNativeGoalMode: () => { nativeGoalTurn = true; } } : {}),
+      ...(tool === "antigravity" ? { onNativeGoalMode: () => { nativeGoalTurn = true; options.observeGoal?.("unknown"); } } : {}),
+      ...(tool === "codex" || tool === "antigravity" ? {onGoalStatus:options.observeGoal} : {}),
       onProcessStart: (processInfo) => {
         startPromptProcessMonitor(sessionId, processInfo);
         if (processInfo.pid !== undefined) registerProcess(processInfo.pid, sessionId);
@@ -2393,8 +2511,16 @@ export async function runAgentSession(
       console.log(`[${ts()}] [QUEUE] Consuming queued message for session ${sessionId}: "${queued.text.slice(0, 50)}"`);
       // setTimeout 而非 setImmediate：给 display loop 的 setInterval
       // 足够时间读到最终状态并终结旧卡片，避免新轮更新旧卡片。
+      thenHandoffs.set(sessionId,(thenHandoffs.get(sessionId)??0)+1);
       setTimeout(() => {
-        consumeQueuedMessage(platform, queued);
+        void Promise.resolve().then(()=>consumeQueuedMessage(platform, queued))
+          .catch(()=>pauseThen(sessionId,tool,"普通排队消息执行失败。"))
+          .finally(()=>{
+            const left=(thenHandoffs.get(sessionId)??1)-1;
+            if(left>0)thenHandoffs.set(sessionId,left);
+            else thenHandoffs.delete(sessionId);
+            thenQueue.wake(sessionId,tool);
+          });
       }, RESPONSE_STALL_RECOVERY_DELAY_MS);
     }
 

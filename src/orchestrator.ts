@@ -14,7 +14,8 @@ import { config as deepCccConfig } from "../deepccc-agent/src/config.ts";
 import { withGitCoAuthor } from "../deepccc-agent/src/file-tools.ts";
 import { createCodexAdapter, parseCodexGoalCommand } from "./adapters/codex-adapter.ts";
 import { antigravityGoals, ANTIGRAVITY_CANCEL_GOAL, describeAntigravityGoal } from "./antigravity-goal.ts";
-import { createManagedGoalRunner, isManagedGoalTool } from "./managed-goal.ts";
+import { parseThen } from "./then-queue.ts";
+import { isManagedGoalTool } from "./managed-goal.ts";
 import { getAntigravityUsageSummary, formatAntigravityUsage } from "./antigravity-usage.ts";
 import { readStreamState } from "./stream-state.ts";
 
@@ -69,6 +70,7 @@ import {
 import {
   clearSessionModelOverride,
   clearSessionEffortOverride,
+  thenQueue, managedGoals, pauseThen, settleThenGoal,
   getSessionStatus,
   getAllSessionsStatus,
   initClaudeSession,
@@ -650,7 +652,7 @@ function isUntitledSessionChatName(name: string): boolean {
 }
 
 const sessionListViews = new Map<string, string[]>();
-const managedGoals = createManagedGoalRunner(join(USER_DATA_DIR, "state", "managed-goals"));
+
 
 function orderSessionsForCard(sessions: SessionsListEntry[]): SessionsListEntry[] {
   return AGENT_TOOLS.flatMap((tool) => sessions.filter((session) => session.tool === tool));
@@ -1124,6 +1126,7 @@ export function configureSafeMaintenanceRuntime(platforms: PlatformAdapter[]): v
       const sessions = getSessionDrainSnapshot();
       return {
         ...sessions,
+        queuedSessionIds: [...new Set([...sessions.queuedSessionIds,...thenQueue.pendingSessions()])],
         activeEngineIds: engineManager.getActiveInstallIds(),
         activeWorkLabels: [],
       };
@@ -1206,6 +1209,9 @@ async function safeMaintenanceStatusText(): Promise<string> {
 // handleCommand — 平台无关的命令分发
 // ---------------------------------------------------------------------------
 
+// Preserve arrival order through asynchronous registry/chat lookups. The lock
+// covers admission only, never the execution of queued tasks.
+const thenAdmissions = new Map<string,Promise<void>>();
 export async function handleCommand(
   platform: PlatformAdapter,
   text: string,
@@ -1220,6 +1226,15 @@ export async function handleCommand(
   const release = beginSafeMaintenanceTrackedWork(
     acceptedBeforeSafeMaintenance ? "accepted-queued-message" : "chat-command",
   );
+  const admissionKey = /^\/then(?:\s|$)/i.test(text.trim()) ? JSON.stringify([platform.kind,chatId]) : undefined;
+  let unlock: (()=>void)|undefined;
+  let turn:Promise<void>|undefined;
+  if(admissionKey){
+    const previous=thenAdmissions.get(admissionKey);
+    turn=new Promise<void>(resolve=>{unlock=resolve;});
+    thenAdmissions.set(admissionKey,turn);
+    if(previous)await previous;
+  }
   try {
     await handleCommandInternal(
       platform,
@@ -1233,6 +1248,8 @@ export async function handleCommand(
       acceptedBeforeSafeMaintenance,
     );
   } finally {
+    unlock?.();
+    if(admissionKey && thenAdmissions.get(admissionKey)===turn)thenAdmissions.delete(admissionKey);
     release();
   }
 }
@@ -1256,6 +1273,7 @@ async function handleCommandInternal(
   const normalizedCommandText = textLower.trim().replace(/\s+/g, " ");
   const isCommandText = !sharedPrefix.matched && textLower.startsWith("/");
   const codexGoalCommand = isCommandText ? parseCodexGoalCommand(text) : null;
+  const thenCommand = isCommandText ? parseThen(text) : null;
   recordChatPlatform(chatId, platform);
   if (platform.kind === "feishu" && chatType === "p2p" && isValidFeishuOpenId(openId)) {
     const receivedAt = Number.isFinite(msgTimestamp) ? new Date(msgTimestamp).toISOString() : new Date().toISOString();
@@ -1340,7 +1358,7 @@ async function handleCommandInternal(
   }
 
   const maintenanceAllowedCommands = new Set([
-    "/stop", "/cancel", "/state", "/sessions", "/usage", "/safestatus", "/cancelsf", "/restart", "/restartsf", "/update", "/updatesf", "/reload", "/help",
+    "/then", "/then pause", "/then clear", "/stop", "/cancel", "/state", "/sessions", "/usage", "/safestatus", "/cancelsf", "/restart", "/restartsf", "/update", "/updatesf", "/reload", "/help",
     "/pin", "/unpin", "/archive", "/unarchive", "/goal", "/goal pause", "/goal clear",
   ]);
   const maintenancePresentationCommand = normalizedCommandText.startsWith("/rename ")
@@ -1980,6 +1998,51 @@ async function handleCommandInternal(
     }
   }
 
+  if (thenCommand) {
+    if (!sessionId || !descriptionTool) {
+      if (
+        chatType === "p2p" &&
+        thenCommand.action === "add" &&
+        (platform.kind === "wechat" || platform.kind === "feishu")
+      ) {
+        const tool = resolveDefaultAgentTool();
+        try {
+          const init = await initClaudeSession(tool, homedir());
+          const switched = await switchChatBinding({
+            chatId,
+            chatType,
+            oldSessionId: null,
+            newSessionId: init.sessionId,
+            tool,
+            chatName: "私聊会话",
+            newDescription: sessionPrefixForTool(tool) + " " + init.sessionId,
+            updateChatInfoFn: (id, name, desc) => platform.updateChatInfo(id, name, desc),
+          });
+          if (!switched.ok) throw new Error("binding failed");
+          sessionId = init.sessionId;
+          descriptionTool = tool;
+        } catch {
+          await platform.sendText(chatId, "无法建立私聊会话，任务未入队。");
+          return;
+        }
+      } else {
+        await platform.sendText(chatId, "当前没有绑定会话。请先使用 /new 或在私聊发送 /then <任务>。");
+        return;
+      }
+    }
+    let response: string;
+    try {
+      response = thenQueue.command(
+        { sessionId, tool: descriptionTool, chatId, openId, platform: platform.kind ?? "" },
+        thenCommand,
+      );
+    } catch {
+      response = "无法读写 /then 队列，未确认调度。请检查本机队列文件，避免重复提交。";
+    }
+    await platform.sendText(chatId, response).catch(() => {});
+    return;
+  }
+
   if (sessionId && descriptionTool && toolLabel) {
     if (codexGoalCommand) {
       if (descriptionTool === "antigravity") {
@@ -1992,9 +2055,9 @@ async function handleCommandInternal(
             await send("ChatCCC 尚未映射 Anti 原生 Goal 的暂停／恢复控制。用 /goal <目标> 明确重新启动；/goal clear 请求取消；/stop 立即中断本轮，但不等于原生目标已取消。");
           } else if (action === "clear") {
             const goal = antigravityGoals.read(sessionId);
-            if (!goal) { await send(describeAntigravityGoal(null, isSessionRunning(sessionId))); return; }
+            if (!goal) { thenQueue.clearGoal(sessionId,descriptionTool); await send(describeAntigravityGoal(null, isSessionRunning(sessionId))); return; }
             if (goal.status === "complete" || goal.status === "cancelled") {
-              antigravityGoals.clearEnded(sessionId); await send("已清除本地已结束的 Antigravity Goal 记录。");
+              antigravityGoals.clearEnded(sessionId); thenQueue.clearGoal(sessionId,descriptionTool); await send("已清除本地已结束的 Antigravity Goal 记录。");
             } else if (isSessionRunning(sessionId)) {
               if (!pushInjection(sessionId, { text: ANTIGRAVITY_CANCEL_GOAL, chatId, openId, msgTimestamp, chatType, traceId: tid })) {
                 await send("取消队列已满，未标记已取消。可用 /stop 立即中断本轮。"); return;
@@ -2024,13 +2087,14 @@ async function handleCommandInternal(
             await send(goal ? `目标：${goal.objective}\n状态：${goal.status} · 已执行 ${goal.rounds} 轮${goal.reason ? "\n" + goal.reason : ""}` : "当前会话没有目标。");
           } else if (action === "pause" || action === "clear") {
             if (action === "pause") managedGoals.pause(id, tool);
-            else managedGoals.clear(id, tool);
+            else {managedGoals.clear(id, tool);thenQueue.clearGoal(id,tool);}
             await send(action === "pause" ? "目标已暂停续跑。正在执行的回合可用 /stop 停止。" : "目标已清除。");
           } else if (isSessionRunning(id) || managedGoals.isRunning(id, tool)) {
             await send("当前会话正在执行。请先暂停或等待本轮结束，再设置或恢复目标。");
           } else {
             const result = await managedGoals.start(id, tool, codexGoalCommand.action === "set"
               ? codexGoalCommand.objective : undefined, async prompt => {
+              thenQueue.beginGoal(id,tool);
               if (isSafeMaintenanceAdmissionClosed()) return { outcome: "stopped", reply: "" };
               const before = await readStreamState(id);
               if (managedGoals.read(id, tool)?.status !== "active") return { outcome: "stopped", reply: "" };
@@ -2041,9 +2105,12 @@ async function handleCommandInternal(
               const fresh = state?.status === "done" && state.turnCount === (before?.turnCount ?? 0) + 1;
               return { outcome, reply: fresh ? state.finalReply : "" };
             });
+            if(result.status==="cleared")thenQueue.clearGoal(id,tool);
+            else settleThenGoal(id,tool,result.status==="complete");
             await send(`目标状态：${result.status} · 已执行 ${result.rounds} 轮${result.reason ? "\n" + result.reason : ""}`);
           }
         } catch (error) {
+          if(action==="set"||action==="resume")pauseThen(id,tool,"目标启动或执行异常。");
           await send(`目标操作失败：${(error as Error).message}`);
         }
         return;
@@ -2055,7 +2122,9 @@ async function handleCommandInternal(
       const { action } = codexGoalCommand;
       if (action === "get" || action === "pause" || action === "clear") {
         try {
-          await platform.sendText(chatId, await createCodexAdapter().controlGoal(sessionId, action));
+          const goalReply=await createCodexAdapter().controlGoal(sessionId, action);
+          if(action==="clear")thenQueue.clearGoal(sessionId,descriptionTool);
+          await platform.sendText(chatId,goalReply);
         } catch {
           await platform.sendText(chatId, "Codex 目标操作失败，请检查目标状态和本机 Codex 版本。").catch(() => {});
         }
@@ -2177,6 +2246,7 @@ async function handleCommandInternal(
 
     if (isCommandText && textLower === "/stop") {
       logTrace(tid, "BRANCH", { cmd: "/stop" });
+      pauseThen(sessionId,descriptionTool,"已收到 /stop。");
       if (isManagedGoalTool(descriptionTool)) {
         try { managedGoals.pause(sessionId, descriptionTool); }
         catch { console.warn("Failed to persist Goal pause"); }

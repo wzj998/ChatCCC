@@ -334,8 +334,8 @@ export function setQueueConsumer(fn: (platform: PlatformAdapter, msg: QueuedMess
   onConsumeQueuedMessage = fn;
 }
 
-export function consumeQueuedMessage(platform: PlatformAdapter, msg: QueuedMessage): void {
-  onConsumeQueuedMessage?.(platform, msg);
+export function consumeQueuedMessage(platform: PlatformAdapter, msg: QueuedMessage): unknown {
+  return onConsumeQueuedMessage?.(platform, msg);
 }
 
 export function resetBindingState(): void {

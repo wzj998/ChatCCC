@@ -45,8 +45,9 @@ describe("Codex goal integration", () => {
     vi.spyOn(JsonRpcClient, "connect").mockResolvedValue(client as unknown as JsonRpcClient);
     const adapter = createCodexAdapter({ metaStore: { get: async () => undefined, set: async () => {}, setThreadId: async () => {} } });
     const events = [];
+    const onGoalStatus=vi.fn();
     for await (const event of adapter.prompt("synthetic", "", process.cwd(), undefined, {
-      codexGoal: { action: "set", objective: "Finish tests" },
+      codexGoal: { action: "set", objective: "Finish tests" }, onGoalStatus,
     })) {
       events.push(event);
     }
@@ -58,6 +59,7 @@ describe("Codex goal integration", () => {
     const replies = events.flatMap(event => event.blocks ?? []).filter(block => block.type === "text").map(block => block.text);
     expect(replies).toEqual(expect.arrayContaining(["first", "second"]));
     expect(replies.at(-1)).toContain(terminalStatus);
+    expect(onGoalStatus).toHaveBeenLastCalledWith(terminalStatus);
     expect(events.filter(event => event.isFinalResponse)).toHaveLength(1);
     expect(events.at(-1)?.isFinalResponse).toBe(true);
     },

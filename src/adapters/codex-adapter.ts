@@ -497,6 +497,7 @@ class CodexAdapter implements ToolAdapter {
                 })
               : undefined;
             const goal = observedGoal === undefined ? state?.goal as ThreadGoal | null | undefined : observedGoal;
+            if (watchingGoal || goal?.status === "active") options?.onGoalStatus?.(goal?.status ?? "unknown");
             if (goal?.status === "active") {
               watchingGoal = true;
               waitForContinuation();
@@ -517,6 +518,7 @@ class CodexAdapter implements ToolAdapter {
 
       if (!signal?.aborted && !completed && idleExpired && watchingGoal) {
         const state = await client.request("thread/goal/get", { threadId: threadIdResolved }, 3000);
+        options?.onGoalStatus?.(state.goal?.status ?? "unknown");
         const status: UnifiedStreamMessage = { type: "assistant", blocks: [{ type: "text", text:
           "\n\n" + describeGoal(state.goal) + (state.goal?.status === "active"
             ? "\n10 秒内未收到自动续跑事件。目标仍保留，可用 /goal resume 继续。" : ""),

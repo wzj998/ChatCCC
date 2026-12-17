@@ -198,7 +198,9 @@ describe("Antigravity native Goal wire integration", () => {
   it("puts native /goal first while preserving the entire wrapped prompt and strips split native markers", async()=>{
     const f=await fixture();try{
       const wrapped="[IM capabilities]\n[User message]\n/goal ship tests\n[/User message]",blocks:any[]=[];
-      for await(const m of f.adapter.prompt("goal-test",wrapped,process.cwd(),undefined,{nativeGoal:{action:"start",objective:"ship tests"}}))blocks.push(...m.blocks);
+      const onGoalStatus=vi.fn();
+      for await(const m of f.adapter.prompt("goal-test",wrapped,process.cwd(),undefined,{nativeGoal:{action:"start",objective:"ship tests"},onGoalStatus}))blocks.push(...m.blocks);
+      expect(onGoalStatus).toHaveBeenCalledWith("complete");
       const wire=f.requests.find(x=>x.method==="session/prompt").params.prompt[0].text;
       expect(wire.startsWith("/goal ship tests\n\n")).toBe(true);expect(wire).toContain(wrapped);
       expect(blocks.filter(x=>x.type==="text").map(x=>x.text).join("")).toBe("done\n");
