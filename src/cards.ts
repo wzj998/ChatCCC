@@ -171,6 +171,7 @@ export function buildHelpCard(
     "发送 **/sessions 关键词** 搜索会话，**/pin** 置顶，**/archive** 归档",
     "发送 **/plan** 以规划模式提问（只读，不执行写操作）",
     "发送 **/ask** 以问答模式提问（只读，不执行写操作）",
+    "发送 **/then <任务>** 排到当前任务结束后执行；**/then** 查看，支持 pause、resume、remove 序号、clear",
     "发送 **/usage** 查看当前 Agent 的用量或余额",
     "发送 **/restart** 重启 ChatCCC 进程",
     "发送 **/update** 更新并重启（仅 npm 全局安装可用）",

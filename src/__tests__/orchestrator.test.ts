@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { PlatformAdapter } from "../platform-adapter.ts";
 import type { SessionInfo, ToolAdapter } from "../adapters/adapter-interface.ts";
 
-const mockStreamStates = new Map<string, { status: "running" | "done" | "stopped"; finalReply: string }>();
+const mockStreamStates = new Map<string, { turnCount?:number; finalReplySentTurn?:number; status: "running" | "done" | "stopped"; finalReply: string }>();
 const mockGetCodexUsageSummary = vi.hoisted(() => vi.fn());
 const mockGetCursorUsageSummary = vi.hoisted(() => vi.fn());
 const mockNativeGoals = vi.hoisted(() => ({ read: vi.fn(), requestCancel: vi.fn(), clearEnded: vi.fn() }));
@@ -39,15 +39,17 @@ vi.mock("../stream-state.ts", () => ({
       accumulatedContent: "",
       finalReply: state.finalReply,
       chunkCount: 0,
-      turnCount: 1,
+      turnCount: state.turnCount ?? 1,
+      finalReplySentTurn: state.finalReplySentTurn,
       contextTokens: 0,
       updatedAt: Date.now(),
       cwd: "F:\\repo",
       tool: "claude",
     };
   },
-  writeStreamState: async (state: { sessionId: string; status: "running" | "done" | "stopped"; finalReply: string }) => {
+  writeStreamState: async (state: { sessionId: string; turnCount?:number; status: "running" | "done" | "stopped"; finalReply: string }) => {
     mockStreamStates.set(state.sessionId, {
+      turnCount:state.turnCount,
       status: state.status,
       finalReply: state.finalReply,
     });
@@ -64,6 +66,11 @@ vi.mock("../stream-state.ts", () => ({
     cwd,
     tool,
   }),
+  isFinalReplySentForTurn:(s:{turnCount:number;finalReplySentTurn?:number})=>s.finalReplySentTurn===s.turnCount,
+  markFinalReplySent:async(id:string,turn:number)=>{
+    const s=mockStreamStates.get(id);
+    if(s?.turnCount===turn)s.finalReplySentTurn=turn;
+  },
   fixStaleStreamStates: async () => {},
 }));
 
@@ -103,6 +110,8 @@ import {
   sessionInfoMap,
   getEffectiveEffortForTool,
   getEffectiveFastModeForTool,
+  thenQueue,
+  managedGoals,
 } from "../session.ts";
 import {
   activePrompts,
@@ -1634,6 +1643,213 @@ describe("handleCommand WeChat processing ack", () => {
     await handleCommand(platform,"/goal clear","anti-control","ou-user",Date.now(),"group");
     expect(mockNativeGoals.clearEnded).toHaveBeenCalledWith(sid);
     expect(platform.sendText).toHaveBeenCalledWith("anti-control",expect.stringContaining("本地已结束"));
+  });
+
+  it.each(["claude", "cursor", "codex", "ccc", "dsh", "antigravity"])(
+    "runs idle /then as one fresh %s turn without leaking the prefix",
+    async (tool) => {
+      const platform = mockPlatform("feishu"),
+        sid = "then-" + tool;
+      platform.extractSessionInfo = vi.fn(() => ({ tool, sessionId: sid }));
+      const prompt = vi.fn(async function* () {
+        yield { type: "assistant" as const, blocks: [{ type: "text" as const, text: "done" }] };
+      });
+      _setAdapterForToolForTest(tool, { ...mockAdapter(sid), prompt });
+      await handleCommand(platform, "/then Check CASE\nsecond line", "then-chat", "user", Date.now(), "group");
+      await vi.waitFor(() => expect(prompt).toHaveBeenCalledTimes(1), { timeout: 10000 });
+      await vi.waitFor(() => expect(thenQueue.pendingSessions()).toHaveLength(0), { timeout: 10000 });
+      expect(prompt).toHaveBeenCalledWith(
+        sid,
+        expect.stringContaining("[User message]\nCheck CASE\nsecond line\n[/User message]"),
+        expect.any(String),
+        expect.any(AbortSignal),
+        expect.any(Object),
+      );
+    },
+  );
+
+  it.each(["claude", "cursor", "codex", "ccc", "dsh", "antigravity"])(
+    "keeps busy /then out of steering and normal queue for %s",
+    async (tool) => {
+      const platform = mockPlatform("feishu"),
+        sid = "busy-then-" + tool;
+      platform.extractSessionInfo = vi.fn(() => ({ tool, sessionId: sid }));
+      activePrompts.set(sid, { controller: new AbortController(), stopped: false, startTime: Date.now() });
+      await handleCommand(platform, "/then follow up", "then-chat", "user", Date.now(), "group");
+      expect(shiftInjection(sid)).toBeUndefined();
+      expect(dequeueMessage(sid)).toBeUndefined();
+      await handleCommand(platform, "/then", "then-chat", "user", Date.now(), "group");
+      expect(platform.sendText).toHaveBeenCalledWith("then-chat", expect.stringContaining("1. follow up"));
+    },
+  );
+
+  it.each(["feishu", "wechat"] as const)(
+    "runs /then in an unbound %s private chat without creating a group",
+    async (kind) => {
+      const platform = mockPlatform(kind),
+        sid = "private-" + kind;
+      const prompt = vi.fn(async function* () {
+        yield { type: "assistant" as const, blocks: [{ type: "text" as const, text: "done" }] };
+      });
+      _setAdapterForToolForTest("claude", { ...mockAdapter(sid), prompt });
+      await handleCommand(platform, "/then hello", "private-" + kind, "user", Date.now(), "p2p");
+      await vi.waitFor(() => expect(prompt).toHaveBeenCalledOnce(), { timeout: 10000 });
+      expect(platform.createGroup).not.toHaveBeenCalled();
+      expect(prompt.mock.calls[0][1]).toContain("[User message]\nhello\n[/User message]");
+      await vi.waitFor(() => expect(thenQueue.pendingSessions()).toHaveLength(0), { timeout: 10000 });
+    },
+  );
+
+  it.each(["claude", "cursor", "codex", "ccc", "dsh", "antigravity"])(
+    "waits for a real %s turn to settle then runs three tasks in order",
+    async (tool) => {
+      const platform = mockPlatform("feishu"),
+        sid = "fifo-" + tool,
+        chat = "fifo-chat-" + tool;
+      platform.extractSessionInfo = vi.fn(() => ({ tool, sessionId: sid }));
+      const messages: string[] = [];
+      let finish!: () => void,
+        active = 0,
+        peak = 0;
+      const prompt = async function* (_sid: string, text: string) {
+        active++;
+        peak = Math.max(peak, active);
+        messages.push(text.split("[User message]\n").at(-1)!.split("\n[/User message]")[0]);
+        if (messages.length === 1) await new Promise<void>((resolve) => (finish = resolve));
+        yield { type: "assistant" as const, blocks: [{ type: "text" as const, text: "ok" }] };
+        active--;
+      };
+      _setAdapterForToolForTest(tool, { ...mockAdapter(sid), prompt });
+      const original = handleCommand(platform, "initial", chat, "user", Date.now(), "group");
+      await vi.waitFor(() => expect(finish).toBeTypeOf("function"), { timeout: 10000 });
+      await Promise.all(
+        ["one", "two", "three"].map((x) =>
+          handleCommand(platform, "/then " + x, chat, "user", Date.now(), "group"),
+        ),
+      );
+      expect(messages).toEqual(["initial"]);
+      expect(shiftInjection(sid)).toBeUndefined();
+      finish();
+      await original;
+      await vi.waitFor(() => expect(thenQueue.pendingSessions()).toHaveLength(0), { timeout: 10000 });
+      expect(messages).toEqual(["initial", "one", "two", "three"]);
+      expect(peak).toBe(1);
+    },
+  );
+
+  it.each(["codex", "antigravity"])(
+    "does not mistake a blocked native %s Goal for successful task completion",
+    async (tool) => {
+      const platform = mockPlatform("feishu"),
+        sid = "goal-wait-" + tool,
+        chat = "goal-wait-chat";
+      platform.extractSessionInfo = vi.fn(() => ({ tool, sessionId: sid }));
+      let finish!: () => void;
+      const calls: string[] = [];
+      const prompt: ToolAdapter["prompt"] = async function* (_sid, text, _cwd, _signal, options) {
+        calls.push(text);
+        if (calls.length === 1) {
+          await new Promise<void>((resolve) => (finish = resolve));
+          options?.onGoalStatus?.("blocked");
+        } else if (calls.length === 2) options?.onGoalStatus?.("complete");
+        yield { type: "assistant", blocks: [{ type: "text", text: "done" }] };
+      };
+      _setAdapterForToolForTest(tool, { ...mockAdapter(sid), prompt });
+      const original = handleCommand(platform, "/goal ship", chat, "user", Date.now(), "group");
+      await vi.waitFor(() => expect(finish).toBeTypeOf("function"), { timeout: 10000 });
+      await handleCommand(platform, "/then report", chat, "user", Date.now(), "group");
+      finish();
+      await original;
+      expect(calls).toHaveLength(1);
+      await handleCommand(platform, "/then resume", chat, "user", Date.now(), "group");
+      expect(calls).toHaveLength(1);
+      await handleCommand(platform, "/goal finish", chat, "user", Date.now(), "group");
+      await vi.waitFor(() => expect(calls).toHaveLength(3), { timeout: 10000 });
+      expect(calls[2]).toContain("[User message]\nreport\n[/User message]");
+      await vi.waitFor(() => expect(thenQueue.pendingSessions()).toHaveLength(0), { timeout: 10000 });
+    },
+  );
+
+  it("never releases a follow-up between managed Goal rounds", async () => {
+    const platform = mockPlatform("feishu"),
+      sid = "managed-s",
+      chat = "managed-chat",
+      tool = "ccc";
+    platform.extractSessionInfo = vi.fn(() => ({ tool, sessionId: sid }));
+    let release!: () => void;
+    const calls: string[] = [];
+    _setAdapterForToolForTest(tool, {
+      ...mockAdapter(sid),
+      prompt: async function* (_id, text) {
+        calls.push(text);
+        if (calls.length === 1) await new Promise<void>((resolve) => (release = resolve));
+        const answer =
+          calls.length === 1
+            ? "evidence1\n[[GOAL:continue]]"
+            : calls.length === 2
+              ? "evidence2\n[[GOAL:complete]]"
+              : "ok";
+        yield { type: "assistant", blocks: [{ type: "text", text: answer }] };
+      },
+    });
+    const work = handleCommand(platform, "/goal objective", chat, "user", Date.now(), "group");
+    await vi.waitFor(() => expect(release).toBeTypeOf("function"), { timeout: 10000 });
+    await handleCommand(platform, "/then follow up", chat, "user", Date.now(), "group");
+    release();
+    await work;
+    expect(managedGoals.read(sid, tool)?.status).toBe("complete");
+    await vi.waitFor(() => expect(thenQueue.pendingSessions()).toHaveLength(0), { timeout: 10000 });
+    expect(calls).toHaveLength(3);
+    expect(calls[1]).toContain("objective");
+    expect(calls[2]).toContain("[User message]\nfollow up\n[/User message]");
+  });
+
+  it("pauses /then on /stop and leaves it intact when /cancel clears ordinary input", async () => {
+    const platform = mockPlatform("feishu"),
+      sid = "stop-s",
+      chat = "stop-chat";
+    platform.extractSessionInfo = vi.fn(() => ({ sessionId: sid, tool: "antigravity" }));
+    activePrompts.set(sid, { controller: new AbortController(), stopped: false, startTime: Date.now() });
+    for (const input of ["/then hold this", "/cancel", "/stop", "/then"])
+      await handleCommand(platform, input, chat, "user", Date.now(), "group");
+    const text = vi.mocked(platform.sendText).mock.calls.at(-1)?.[1];
+    expect(text).toContain("暂停");
+    expect(text).toContain("hold this");
+  });
+
+  it("pauses after an ordinary turn fails and does not replay a follow-up as a bot command", async () => {
+    const platform = mockPlatform("feishu"),
+      sid = "failed-s",
+      chat = "failed-chat",
+      tool = "claude";
+    platform.extractSessionInfo = vi.fn(() => ({ sessionId: sid, tool }));
+    let release!: () => void;
+    const calls: string[] = [];
+    _setAdapterForToolForTest(tool, {
+      ...mockAdapter(sid),
+      prompt: async function* (_sid, text) {
+        calls.push(text);
+        if (calls.length === 1) {
+          await new Promise<void>((resolve) => (release = resolve));
+          throw new Error("expected provider failure");
+        }
+        yield { type: "assistant", blocks: [{ type: "text", text: "ok" }] };
+      },
+    });
+    const send = (text: string) => handleCommand(platform, text, chat, "user", Date.now(), "group");
+    const original = send("initial");
+    await vi.waitFor(() => expect(release).toBeTypeOf("function"), { timeout: 10000 });
+    await send("/then /new codex");
+    release();
+    await original;
+    expect(calls).toHaveLength(1);
+    await send("/then");
+    expect(vi.mocked(platform.sendText).mock.calls.at(-1)?.[1]).toContain("暂停");
+    await send("/then resume");
+    await vi.waitFor(() => expect(calls).toHaveLength(2), { timeout: 10000 });
+    expect(calls[1]).toContain("[User message]\n/new codex\n[/User message]");
+    expect(platform.createGroup).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(thenQueue.pendingSessions()).toHaveLength(0), { timeout: 10000 });
   });
 
   it("shows Antigravity configuration instead of Claude for an unbound /model query", async () => {

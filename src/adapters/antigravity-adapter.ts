@@ -323,7 +323,9 @@ export function createAntigravityAdapter({
         const remaining = goalFilter?.flush();
         if (remaining) yield { type: "assistant", blocks: [{ type: "text", text: remaining }] };
         if (goal && goalFilter) {
-          goalStore.setStatus(sessionId, goal.id, steeringFailed ? "unconfirmed" : goalFilter.terminal ?? "unconfirmed");
+          const goalStatus = steeringFailed ? "unconfirmed" : goalFilter.terminal ?? "unconfirmed";
+          goalStore.setStatus(sessionId, goal.id, goalStatus);
+          options?.onGoalStatus?.(goalStatus);
         }
         settled = true;
       } finally {

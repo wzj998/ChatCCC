@@ -467,7 +467,10 @@ ChatCCC 通过 Codex 的 **app-server 模式**（一个常驻进程 + WebSocket 
 | `/model` | 查看或切换当前会话的模型 |
 | `/fast` | 查看当前 Codex 会话的 Fast 模式；使用 `/fast on` 或 `/fast off` 切换 |
 | `/stop` | 停止当前回复 |
-| `/cancel` | 取消当前会话里排队等待处理的消息 |
+| `/then <任务>` | 六种 Agent 通用：不注入当前轮，当前任务正常结束后在同一会话逐项执行；空闲时立即执行。 |
+| `/then` | 查看执行中和等待中的任务，`/then remove 2` 移除第 2 个等待项，`/then clear` 清空等待项。 |
+| `/then pause`、`/then resume` | 暂停、恢复后续任务，不打断正在执行的回合。 |
+| `/cancel` | 取消普通缓存及待注入消息，不清除 `/then` 队列。 |
 | `/state` | 查看当前会话状态 |
 | `/cd` | 查看或设置后续新建会话的默认工作目录，不改变当前会话；飞书私聊自身始终使用系统用户目录 |
 | `/sessions` | 查看所有会话状态 |
@@ -492,6 +495,20 @@ Antigravity 会话内发送 `/usage`（其他会话也可用 `/usage antigravity
 Antigravity 使用 **CLI 原生 Goal**（不是 ChatCCC 的 8 轮托管循环）。用 /goal <目标> 或 /goal edit <目标> 在当前空闲会话启动；/goal 查看本机接入记录；/goal clear 请求原生取消（运行中经同连接注入，空闲时发起取消回合），仅收到 GOAL_CANCELLED 且请求正常结束后确认取消。原生 GOAL_COMPLETE 同样需要正常请求结束才确认完成；错误、中断、无标记等均显示未确认状态，不自动续跑。已确认结束的本地记录可用 /goal clear 清理。Anti 的 /goal pause、/goal resume 暂未映射；/stop 立即中断当前执行，但不等同于原生目标已取消，停止后可再发 /goal clear 请求取消，或明确用 /goal <目标> 重新开始。服务重启不会自动重启未知状态的目标；外部 CLI 设置的目标也不会伪装成本机已知状态。ACP 未公布原生 goal 命令时明确失败，不降级为普通提示词。当前执行中的普通回合需先结束或停止后才能设置新目标。原生 Goal 期间已在途注入的终结收尾预算为 60 秒；普通会话仍为 10 秒，不改变权限或停滞保护。
 
 原生行为参考：[Antigravity Goal 文档](https://antigravity.google/docs/commands/goal/)。
+
+#### 串行后续任务（/then）
+
+在飞书群聊或飞书、微信私聊中，每项单独发一条消息。例如，正在重构模块时依次发送：
+
+~~~text
+/then 运行全部单元测试，报告结果
+/then 检查本次改动，列出需要人工决定的问题
+~~~
+
+- 适用于 Claude Code、Cursor、Codex、DeepCCC、DSH、Antigravity。空闲立即执行，忙时按接收顺序排队，最多 50 个等待项。每次只启动一个独立回合，沿用同一 Agent、会话上下文和工作目录。不改变普通消息原来的注入或缓存逻辑；已有普通缓存先处理。
+- /then 后面的内容作为 Agent 提示词，不会在调度时再次解析为 ChatCCC 管理指令。/then 本身不创建新群。已绑定的会话不会因为默认 Agent 变化而改投其他会话。队列管理限于原平台、原聊天和原发送者。
+- 普通回合正常结束即推进；这不表示后台作业已结束或业务验收已通过。Goal 需要明确完成，跨轮等待；暂停、受阻或结果不明不视为完成。/stop 和执行异常暂停队列并保留待办。已经开始执行的后续项失败后保留在第 1 项，/then resume 将重试；若可能已产生副作用，先检查并用 /then remove 1 跳过。
+- /then pause 不打断当前回合；/then clear 仅清空等待项。/then remove 的序号从 1 开始，不含运行中的任务。/then resume 从暂停处继续。队列写入 ~/.chatccc/state/then-queue/，包含任务原文，请保护本机用户目录。服务重启后不自动执行，需要手动恢复。仅限单服务进程，不提供跨崩溃的严格恰好一次保证。
 
 Codex 使用原生 Goal。Cursor、DeepCCC、DSH 的目标由 ChatCCC 保存，按对应 Agent 的普通执行配置逐轮运行，支持命令、文件操作等已启用的工具。每次最多自动推进 8 轮，完成、受阻、状态缺失或结果重复时停止；服务重启后用 `/goal resume` 恢复。暂停和清除会停止后续调度。要中断正在执行的回合，使用 `/stop`。
 
