@@ -20,6 +20,7 @@ import { getAntigravityUsageSummary, formatAntigravityUsage } from "./antigravit
 import { readStreamState } from "./stream-state.ts";
 
 import { AGENT_TOOLS, isAgentTool } from "./agent-tool.ts";
+import { describePerson, parseNewPerson, parsePosition, type Position } from "./agent-team/person.ts";
 import { makeTraceId, logTrace } from "./trace.ts";
 import { appendStartupTrace, exitWithStartupTrace } from "./shared.ts";
 import {
@@ -1616,8 +1617,24 @@ async function handleCommandInternal(
     return;
   }
 
-  if (isCommandText && (textLower === "/new" || textLower.startsWith("/new "))) {
-    const toolArg = text.slice(5).trim().toLowerCase();
+  if (isCommandText && /^\/new(?:\s|$)/i.test(text)) {
+    const args = text.slice(4).trim();
+    let toolArg = args.toLowerCase();
+    let position: Position | undefined;
+    if (/^person(?:\s|$)/i.test(args)) {
+      if (platform.kind !== "feishu") {
+        await platform.sendText(chatId, "员工需要独立群聊，目前仅支持飞书。");
+        return;
+      }
+      try {
+        const parsed = parseNewPerson(args.slice("person".length));
+        position = parsed.position;
+        toolArg = parsed.tool ?? "";
+      } catch (err) {
+        await platform.sendText(chatId, (err as Error).message + "\n用法：/new person [--agent codex] [岗位] [职责]");
+        return;
+      }
+    }
     const tool = toolArg === "anti" ? "antigravity" : toolArg || resolveDefaultAgentTool();
     logTrace(tid, "BRANCH", { cmd: "/new", tool });
     if (!isAgentTool(tool)) {
@@ -1669,7 +1686,7 @@ async function handleCommandInternal(
     }
 
     const cwd = sessionCwd;
-    const initialName = sessionChatName("新会话", cwd);
+    const initialName = sessionChatName(position?.role ?? "新会话", cwd);
 
     // /new 的平台语义保持不同：微信在当前私聊新建 session；飞书显式
     // /new 始终创建独立群聊。飞书私聊自己的常驻 session 不在这里切换。
@@ -1780,22 +1797,34 @@ async function handleCommandInternal(
     // 让新群的默认工作目录继承当前会话的 cwd
     await setDefaultCwd(cwd, newChatId);
     bindChatToSession(sessionId, newChatId);
-    await recordSessionRegistry({
-      chatId: newChatId,
-      sessionId,
-      tool,
-      chatType: "group",
-      chatName: initialName,
-      turnCount: 0,
-      startTime: Date.now(),
-      running: false,
-    });
+    try {
+      await recordSessionRegistry({
+        chatId: newChatId,
+        sessionId,
+        tool,
+        chatType: "group",
+        chatName: initialName,
+        ...(position ? {
+          namePolicy: "fixed",
+          person: { ...position, workspace: cwd, ownerId: openId },
+        } : {}),
+        turnCount: 0,
+        startTime: Date.now(),
+        running: false,
+      });
+    } catch (err) {
+      if (!position) throw err;
+      await platform.sendText(chatId, "已建群但员工档案保存失败。请检查本地会话存储，暂勿向新群派发任务。");
+      return;
+    }
     await saveSessionTool(sessionId, tool, initialName);
 
     await platform.sendCard(
       newChatId,
       `${toolLabel} Session Ready`,
-      `群聊已创建，这是你的 **${toolLabel}** 会话群。\n\n` +
+      (position ? "员工已创建。\n" + describePerson(position) +
+        "\n发送 /person 查看档案，创建者可用 /person set 岗位 [职责] 调整。\n\n" : "") +
+        `群聊已创建，这是你的 **${toolLabel}** 会话群。\n\n` +
         `**Session ID:** ${sessionId}\n` +
         `**工作目录:** \`${cwd}\`\n\n` +
         `直接在这里发消息即可与 ${toolLabel} 对话。\n\n` +
@@ -1844,6 +1873,13 @@ async function handleCommandInternal(
         // prompt 虽能启动，却找不到生成卡片目标，收尾也无法清除 running。
         const registry = await loadSessionRegistryForBinding();
         const record = registry[chatId];
+        // A copied group description must not turn an unrelated chat into a
+        // second entrance to a private employee session (or vice versa).
+        if ((record?.person && (record.sessionId !== sessionId || record.tool !== descriptionTool)) ||
+            Object.values(registry).some(r => r.person && r.sessionId === sessionId && r.chatId !== chatId)) {
+          await platform.sendText(chatId, "员工会话与群描述不匹配，请恢复原群描述后重试。").catch(() => {});
+          return;
+        }
         if (record?.sessionId && record.sessionId !== sessionId) {
           unbindChatFromSession(record.sessionId, chatId);
         }
@@ -1996,6 +2032,54 @@ async function handleCommandInternal(
         `[${ts()}] [INFO] Cannot load registry for p2p ${chatId}: ${(err as Error).message}`,
       );
     }
+  }
+
+  if (isCommandText && /^\/person(?:\s|$)/i.test(text)) {
+    const record = (await loadSessionRegistryForBinding())[chatId];
+    const person = record?.person;
+    if (platform.kind !== "feishu" || !person || !sessionId || record.sessionId !== sessionId) {
+      await platform.sendText(chatId, "这不是员工群。请在飞书发送 /new person 用研 分析用户反馈。");
+      return;
+    }
+    const args = text.slice("/person".length).trim();
+    if (!args) {
+      await platform.sendText(chatId, describePerson(person) + "\n工作目录：" + person.workspace +
+        "\nAgent：" + toolLabel + "\n创建者可用 /person set 岗位 [职责] 调整。");
+      return;
+    }
+    if (!/^set\s+/i.test(args)) {
+      await platform.sendText(chatId, "用法：/person 或 /person set 岗位 [职责]");
+      return;
+    }
+    if (!openId || person.ownerId !== openId || isSessionRunning(sessionId)) {
+      await platform.sendText(chatId, "仅创建者可在员工空闲时调整岗位。");
+      return;
+    }
+    let next: Position;
+    try {
+      next = parsePosition(args.slice(3));
+    } catch (err) {
+      await platform.sendText(chatId, (err as Error).message);
+      return;
+    }
+    const chatName = sessionChatName(next.role, person.workspace);
+    try {
+      await recordSessionRegistry({
+        chatId, sessionId, tool: record.tool, chatName, person: { ...person, ...next },
+      });
+    } catch {
+      await platform.sendText(chatId, "岗位保存失败，原档案未修改。");
+      return;
+    }
+    try {
+      await platform.updateChatInfo(chatId, chatName, sessionPrefixForTool(record.tool) + " " + sessionId);
+      await saveSessionTool(sessionId, record.tool, chatName);
+    } catch {
+      await platform.sendText(chatId, "档案已更新，但群名未能同步。");
+      return;
+    }
+    await platform.sendText(chatId, "档案已更新，下轮生效。历史消息仍保留，可用 /forget 重置。\n" + describePerson(next));
+    return;
   }
 
   if (thenCommand) {
@@ -2582,6 +2666,12 @@ async function handleCommandInternal(
           "green",
         );
         logTrace(tid, "DONE", { outcome: "session_already_current", sessionId });
+        return;
+      }
+
+      const bindings = await loadSessionRegistryForBinding();
+      if (bindings[chatId]?.person || Object.values(bindings).some(r => r.sessionId === target.sessionId && r.person)) {
+        await platform.sendText(chatId, "员工有独立会话，请在对应员工群沟通；重置上下文请用 /forget。");
         return;
       }
 

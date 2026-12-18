@@ -160,6 +160,7 @@ export function buildHelpCard(
   const defaultToolLabel = opts.defaultToolLabel ?? "Claude Code";
   const lines = [
     `发送 **/new** 创建新会话（使用 /cd 设置的目录，默认 ${defaultToolLabel}）`,
+    "飞书发送 **/new person [岗位] [职责]** 创建独立员工群，**/person** 查看档案",
     "发送 **/new claude** 创建新 Claude 会话",
     "发送 **/new cursor** 创建新 Cursor 会话",
     "发送 **/new codex** 创建新 Codex 会话",

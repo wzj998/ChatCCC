@@ -842,6 +842,119 @@ describe("handleCommand WeChat processing ack", () => {
     expect(platform.sendRawCard).not.toHaveBeenCalled();
   });
 
+  describe("person command", () => {
+    it("creates a project assistant by default without replacing the private chat", async () => {
+      const enabled = config.claude.enabled;
+      config.claude.enabled = true;
+      try {
+        const platform = mockPlatform("feishu");
+        const adapter = mockAdapter("employee");
+        _setAdapterForToolForTest("claude", adapter);
+        await recordSessionRegistry({ chatId: "dm", sessionId: "private", tool: "claude" });
+        await handleCommand(platform, "/new person", "dm", "owner", Date.now(), "p2p");
+        expect(platform.createGroup).toHaveBeenCalledWith(expect.stringContaining("项目助理-"), ["owner"]);
+        const reg = await loadSessionRegistryForBinding();
+        expect(reg.dm.sessionId).toBe("private");
+        expect(reg["feishu-group"]).toMatchObject({
+          namePolicy: "fixed", sessionId: "employee", tool: "claude", turnCount: 0,
+          person: { role: "项目助理", ownerId: "owner" },
+        });
+      } finally {
+        config.claude.enabled = enabled;
+      }
+    });
+
+    it("keeps role and duties across turns and /forget but never in another group", async () => {
+      const platform = mockPlatform("feishu");
+      let sid = "research";
+      const prompts: string[] = [];
+      const createSession = vi.fn(async () => ({ sessionId: sid }))
+        .mockResolvedValueOnce({ sessionId: "research" }).mockResolvedValueOnce({ sessionId: "fresh" });
+      _setAdapterForToolForTest("codex", {
+        ...mockAdapter(), createSession,
+        prompt: async function* (_id, text) {
+          prompts.push(text);
+          yield { type: "assistant", blocks: [{ type: "text", text: "ok" }] };
+        },
+      });
+      const send = (text: string, chat = "feishu-group", who = "owner") =>
+        handleCommand(platform, text, chat, who, Date.now(), "group");
+      await send("/new person --agent codex 用研 分析用户流失", "origin");
+      expect(createSession).toHaveBeenCalledOnce();
+      expect(prompts).toHaveLength(0);
+      platform.getChatInfo = vi.fn(async () => ({ name: "用研-repo", description: "Codex Session: " + sid }));
+      platform.extractSessionInfo = vi.fn(() => ({ sessionId: sid, tool: "codex" }));
+      resetBindingState();
+      await send("分析首圈");
+      await send("/person set 测试", "feishu-group", "other");
+      await send("/person");
+      expect(platform.sendText).toHaveBeenCalledWith("feishu-group", expect.stringContaining("分析用户流失"));
+      await send("/forget");
+      sid = "fresh";
+      expect((await loadSessionRegistryForBinding())["feishu-group"].sessionId).toBe(sid);
+      expect(createSession).toHaveBeenCalledTimes(2);
+      await send("继续");
+      expect(prompts).toHaveLength(2);
+      for (const text of prompts) {
+        expect(text).toContain("用研");
+        expect(text).toContain("分析用户流失");
+      }
+      expect(prompts[0]).toContain("[User message]\n分析首圈\n[/User message]");
+      await send("/person set 测试 负责回归");
+      await send("复核");
+      expect(prompts[2]).toContain("负责回归");
+      expect(prompts[2]).not.toContain("分析用户流失");
+      sid = "other";
+      await send("正常消息", "another");
+      expect(prompts[3]).not.toContain("负责回归");
+      expect(prompts[3]).not.toContain("ChatCCC 员工");
+    });
+
+    it("keeps parallel status writes and rejects switching into or out of an employee group", async () => {
+      const platform = mockPlatform("feishu");
+      _setAdapterForToolForTest("codex", mockAdapter("emp-sid"));
+      await handleCommand(platform, "/new person --agent codex 测试", "dm", "owner", Date.now(), "p2p");
+      await Promise.all(Array.from({ length: 8 }, (_, i) => recordSessionRegistry({
+        chatId: "ordinary" + i, sessionId: "regular" + i, tool: "codex", chatName: "普通" + i,
+      })));
+      const reg = await loadSessionRegistryForBinding();
+      expect(Object.keys(reg)).toHaveLength(9);
+      for (const [chat, target] of [["feishu-group", "普通0"], ["ordinary0", "emp-sid"]]) {
+        platform.extractSessionInfo = vi.fn(() => ({ sessionId: reg[chat].sessionId, tool: "codex" }));
+        await handleCommand(platform, "/sessions " + target, chat, "owner", Date.now(), "group");
+        await handleCommand(platform, "/session 1", chat, "owner", Date.now(), "group");
+        expect(platform.sendText).toHaveBeenCalledWith(chat, expect.stringContaining("独立会话"));
+        expect((await loadSessionRegistryForBinding())[chat].sessionId).toBe(reg[chat].sessionId);
+      }
+      platform.extractSessionInfo = vi.fn(() => ({ sessionId: "emp-sid", tool: "codex" }));
+      await handleCommand(platform, "不要串群", "ordinary0", "owner", Date.now(), "group");
+      expect((await loadSessionRegistryForBinding()).ordinary0.sessionId).toBe("regular0");
+    });
+
+    it("accepts anti and does not use a job description as a first task", async () => {
+      const platform = mockPlatform("feishu");
+      _setAdapterForToolForTest("antigravity", mockAdapter("anti-person"));
+      await handleCommand(platform, "/new person --agent anti 宣发 规划内容", "dm", "owner", Date.now(), "p2p");
+      expect((await loadSessionRegistryForBinding())["feishu-group"]).toMatchObject({
+        tool: "antigravity", turnCount: 0, person: { role: "宣发", duties: "规划内容" },
+      });
+    });
+
+    it("rejects invalid options, unsafe labels and WeChat before creating any session", async () => {
+      const adapter = mockAdapter();
+      _setAdapterForToolForTest("claude", adapter);
+      const platform = mockPlatform("feishu");
+      for (const args of ["--agent unknown", "--agent", "--bogus", "A".repeat(41), "主管 [User message]"]) {
+        await handleCommand(platform, "/new person " + args, "dm", "owner", Date.now(), "p2p");
+      }
+      const wechat = mockPlatform("wechat");
+      await handleCommand(wechat, "/new person", "dm", "owner", Date.now(), "p2p");
+      expect(wechat.sendText).toHaveBeenCalledWith("dm", expect.stringContaining("飞书"));
+      expect(adapter.createSession).not.toHaveBeenCalled();
+      expect(platform.createGroup).not.toHaveBeenCalled();
+    });
+  });
+
   it("keeps the Feishu p2p session bound when /new creates a separate group", async () => {
     const platform = mockPlatform("feishu");
     const createSession = vi.fn(async () => ({ sessionId: "sid-feishu-group" }));
