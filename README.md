@@ -462,6 +462,8 @@ ChatCCC 通过 Codex 的 **app-server 模式**（一个常驻进程 + WebSocket 
 | `/new cursor` | 创建 Cursor 会话；飞书中会创建新群 |
 | `/new codex` | 创建 Codex 会话；飞书中会创建新群 |
 | `/new ccc` | 创建内置 CCC Agent 会话；飞书中会创建新群 |
+| `/new person [--agent 工具] [岗位] [职责]` | 飞书新建独立员工群，默认使用当前 `/cd` 的新会话目录、默认 Agent 和“项目助理”岗位。例：`/new person 用研 分析新手流失`、`/new person --agent codex 测试 负责回归`。职责不会作为首个任务执行 |
+| `/person`、`/person set 岗位 [职责]` | 在员工群查看档案；仅创建者可在空闲时替换岗位和职责。每轮带入岗位背景，重启和 `/forget` 保留岗位；换岗不清历史。员工群不参与 `/session` 换绑，岗位不授予额外权限，不自动派单 |
 | `/new dsh` | 创建 DeepSeek Harness 会话；飞书中会创建新群 |
 | `/forget` | 在当前聊天原地重置会话（忘掉上下文）；群聊保留工作目录，飞书私聊固定使用系统用户目录 |
 | `/model` | 查看或切换当前会话的模型 |

@@ -1,4 +1,6 @@
-import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { readFile, writeFile, mkdir, rename, unlink } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { personContext, type Person } from "./agent-team/person.ts";
 import { ThenQueue } from "./then-queue.ts";
 import { createManagedGoalRunner, isManagedGoalTool } from "./managed-goal.ts";
 import { beginSafeMaintenanceTrackedWork } from "./safe-maintenance.ts";
@@ -954,6 +956,7 @@ export const SESSION_REGISTRY_FILE = join(USER_DATA_DIR, "state", "session-regis
 let sessionRegistryFile = SESSION_REGISTRY_FILE;
 
 export interface SessionRegistryUpdate {
+  person?: Person;
   chatId: string;
   sessionId: string;
   tool: string;
@@ -974,6 +977,7 @@ export interface SessionRegistryUpdate {
 }
 
 interface SessionRegistryRecord {
+  person?: Person;
   chatId: string;
   sessionId: string;
   tool: string;
@@ -992,12 +996,14 @@ interface SessionRegistryRecord {
 
 type SessionRegistryData = Record<string, SessionRegistryRecord>;
 
-async function loadSessionRegistry(): Promise<SessionRegistryData> {
+async function loadSessionRegistry(strict = false, path = sessionRegistryFile): Promise<SessionRegistryData> {
   try {
-    const raw = await readFile(sessionRegistryFile, "utf-8");
+    const raw = await readFile(path, "utf-8");
     const parsed = JSON.parse(raw) as SessionRegistryData;
-    return parsed && typeof parsed === "object" ? parsed : {};
-  } catch {
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Invalid registry");
+    return parsed;
+  } catch (err) {
+    if (strict && (err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     return {};
   }
 }
@@ -1027,45 +1033,58 @@ export async function rebuildBindingsFromRegistry(): Promise<void> {
   rebuildSessionChatsFromRegistry(registry);
 }
 
-async function saveSessionRegistry(data: SessionRegistryData): Promise<void> {
-  try {
-    await mkdir(dirname(sessionRegistryFile), { recursive: true });
-    await writeFile(sessionRegistryFile, JSON.stringify(data, null, 2), "utf-8");
-  } catch (err) {
-    console.error(`[${ts()}] Failed to save session-registry.json: ${(err as Error).message}`);
+// Multiple employees can finish simultaneously. Serialize read-modify-write and
+// replace atomically so a status update cannot lose a newly created position.
+let registryTail = Promise.resolve();
+function mutateRegistry(change: (data: SessionRegistryData) => void, required = false): Promise<void> {
+  const path = sessionRegistryFile;
+  const op = registryTail.then(async () => {
+    const data = await loadSessionRegistry(true, path);
+    change(data);
+    await mkdir(dirname(path), { recursive: true });
+    const tmp = path + "." + randomUUID() + ".tmp";
+    try {
+      await writeFile(tmp, JSON.stringify(data, null, 2), "utf-8");
+      await rename(tmp, path);
+    } catch (err) {
+      await unlink(tmp).catch(() => {});
+      throw err;
+    }
+  });
+  registryTail = op.catch((err) => {
+    console.error("Failed to update session-registry.json:", (err as Error).message);
     fileLog.flush();
-  }
+  });
+  return required ? op : registryTail;
 }
 
-export async function recordSessionRegistry(update: SessionRegistryUpdate): Promise<void> {
-  const data = await loadSessionRegistry();
-  const existing = data[update.chatId];
-  const now = update.updatedAt ?? Date.now();
+export function recordSessionRegistry(update: SessionRegistryUpdate): Promise<void> {
+  return mutateRegistry((data) => {
+    const existing = data[update.chatId];
+    const now = update.updatedAt ?? Date.now();
 
-  data[update.chatId] = {
-    chatId: update.chatId,
-    sessionId: update.sessionId,
-    tool: update.tool,
-    chatType: update.chatType ?? existing?.chatType,
-    chatName: update.chatName ?? existing?.chatName ?? "",
-    displayTitle: update.displayTitle ?? existing?.displayTitle,
-    pinned: update.pinned ?? existing?.pinned,
-    archivedAt: update.archivedAt === null ? undefined : update.archivedAt ?? existing?.archivedAt,
-    namePolicy: update.namePolicy ?? existing?.namePolicy,
-    turnCount: update.turnCount ?? existing?.turnCount ?? 0,
-    lastContextTokens: update.lastContextTokens ?? existing?.lastContextTokens ?? 0,
-    startTime: update.startTime ?? existing?.startTime ?? now,
-    updatedAt: now,
-    running: update.running ?? existing?.running ?? false,
-  };
-
-  await saveSessionRegistry(data);
+    data[update.chatId] = {
+      chatId: update.chatId,
+      sessionId: update.sessionId,
+      tool: update.tool,
+      chatType: update.chatType ?? existing?.chatType,
+      chatName: update.chatName ?? existing?.chatName ?? "",
+      displayTitle: update.displayTitle ?? existing?.displayTitle,
+      pinned: update.pinned ?? existing?.pinned,
+      archivedAt: update.archivedAt === null ? undefined : update.archivedAt ?? existing?.archivedAt,
+      namePolicy: update.namePolicy ?? existing?.namePolicy,
+      person: update.person ?? existing?.person,
+      turnCount: update.turnCount ?? existing?.turnCount ?? 0,
+      lastContextTokens: update.lastContextTokens ?? existing?.lastContextTokens ?? 0,
+      startTime: update.startTime ?? existing?.startTime ?? now,
+      updatedAt: now,
+      running: update.running ?? existing?.running ?? false,
+    };
+  }, update.person !== undefined);
 }
 
-export async function removeSessionRegistryRecord(chatId: string): Promise<void> {
-  const data = await loadSessionRegistry();
-  delete data[chatId];
-  await saveSessionRegistry(data);
+export function removeSessionRegistryRecord(chatId: string): Promise<void> {
+  return mutateRegistry((data) => { delete data[chatId]; });
 }
 
 export function _setSessionRegistryFileForTest(filePath: string): void {
@@ -1788,7 +1807,10 @@ async function runSessionTurn(
     const enabledSkillNames = imSkillNamesForPlatform(platform);
     var imSkillsPrompt = await buildImSkillsPromptCached({ variables: skillVariables, enabledSkillNames });
     await exportSkillSubDocs({ variables: skillVariables, enabledSkillNames }, imSkillsCacheDir);
+    const binding = platform.kind === "feishu" ? (await loadSessionRegistry(true))[_chatId] : undefined;
+    const person = binding?.sessionId === sessionId && binding.tool === tool ? binding.person : undefined;
     var userTextWithCapabilities = [
+      ...(person ? [personContext(person), ""] : []),
       ...(imSkillsPrompt ? [imSkillsPrompt, ""] : []),
       "[User message]",
       userText,
