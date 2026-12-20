@@ -19,6 +19,7 @@ import { isManagedGoalTool } from "./managed-goal.ts";
 import { getAntigravityUsageSummary, formatAntigravityUsage } from "./antigravity-usage.ts";
 import { readStreamState } from "./stream-state.ts";
 
+import { executeWorktree, parseWorktree, sessionDirectory, switchingWorktree } from "./worktree-service.ts";
 import { AGENT_TOOLS, isAgentTool } from "./agent-tool.ts";
 import { describePerson, parseNewPerson, parsePosition, type Position } from "./agent-team/person.ts";
 import { makeTraceId, logTrace } from "./trace.ts";
@@ -1511,7 +1512,7 @@ async function handleCommandInternal(
       if (sessionInfoResult) {
         const adapter = getAdapterForTool(sessionInfoResult.tool, sessionInfoResult.sessionId);
         const info = await adapter.getSessionInfo(sessionInfoResult.sessionId);
-        sessionCwd = info?.cwd;
+        sessionCwd = await sessionDirectory(sessionInfoResult.tool, sessionInfoResult.sessionId, info?.cwd);
       }
     } catch {
       /* 非会话群或获取失败，不显示 */
@@ -1617,7 +1618,14 @@ async function handleCommandInternal(
     return;
   }
 
-  if (isCommandText && /^\/new(?:\s|$)/i.test(text)) {
+  let wt: ReturnType<typeof parseWorktree>;
+  try {
+    wt = isCommandText ? parseWorktree(text) : undefined;
+  } catch (err) {
+    await platform.sendText(chatId, (err as Error).message);
+    return;
+  }
+  if (!wt && isCommandText && /^\/new(?:\s|$)/i.test(text)) {
     const args = text.slice(4).trim();
     let toolArg = args.toLowerCase();
     let position: Position | undefined;
@@ -1804,6 +1812,7 @@ async function handleCommandInternal(
         tool,
         chatType: "group",
         chatName: initialName,
+        lastCwd: cwd,
         ...(position ? {
           namePolicy: "fixed",
           person: { ...position, workspace: cwd, ownerId: openId },
@@ -2034,6 +2043,22 @@ async function handleCommandInternal(
     }
   }
 
+  if (wt) {
+    let reply: string;
+    try {
+      reply = await executeWorktree({
+        id: sessionId ?? "", tool: descriptionTool ?? "", chatId, platform, openId,
+      }, wt);
+    } catch (err) {
+      reply = "工作树操作失败：" + (err as Error).message;
+    }
+    await platform.sendText(chatId, reply);
+    return;
+  }
+  if (sessionId && switchingWorktree(sessionId)) {
+    await platform.sendText(chatId, "工作树切换中，请稍后重试。");
+    return;
+  }
   if (isCommandText && /^\/person(?:\s|$)/i.test(text)) {
     const record = (await loadSessionRegistryForBinding())[chatId];
     const person = record?.person;
@@ -2498,6 +2523,7 @@ async function handleCommandInternal(
       // 旧 session 状态完全保留)。
       let newSessionId: string;
       try {
+        if (!isFeishuP2p(platform, chatType)) cwd = await sessionDirectory(descriptionTool, sessionId, cwd) ?? cwd;
         const init = await initClaudeSession(descriptionTool, cwd);
         newSessionId = init.sessionId;
       } catch (err) {
@@ -2979,7 +3005,7 @@ async function handleCommandInternal(
       let cwd: string | undefined;
       try {
         const info = await adapter.getSessionInfo(sessionId);
-        cwd = info?.cwd;
+        cwd = await sessionDirectory(descriptionTool, sessionId, info?.cwd);
       } catch (err) {
         console.error(
           `[${ts()}] [GIT] getSessionInfo FAIL: ${(err as Error).message}`,

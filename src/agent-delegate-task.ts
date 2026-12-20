@@ -19,6 +19,7 @@ export interface DelegateAgentTaskInput {
   tool: string;
   cwd: string;
   promptText: string;
+  backgroundPrompt?: boolean;
   openIds: string[];
   chatNamePrefix?: string;
   msgTimestamp?: number;
@@ -53,6 +54,7 @@ export async function delegateAgentTask(input: DelegateAgentTaskInput): Promise<
       sessionId,
       tool: input.tool,
       chatType: "group",
+      lastCwd: cwd,
       chatName,
       displayTitle,
       turnCount: 0,
@@ -84,7 +86,7 @@ export async function delegateAgentTask(input: DelegateAgentTaskInput): Promise<
   avatarUpdate.catch(() => {});
 
   if (hasPrompt) {
-    await resumeAndPrompt(
+    const turn = resumeAndPrompt(
       sessionId,
       input.promptText,
       input.platform,
@@ -94,6 +96,11 @@ export async function delegateAgentTask(input: DelegateAgentTaskInput): Promise<
       input.traceId,
       input.openIds?.[0],
     );
+    if (input.backgroundPrompt) {
+      void turn.catch(() => input.platform.sendText(chatId, "首条任务启动失败，请在此群重试。").catch(() => {}));
+    } else {
+      await turn;
+    }
   }
 
   console.log(`[${ts()}] [AGENT-DELEGATE-TASK] created ${toolLabel} session=${sessionId} chat=${chatId} cwd=${cwd}`);

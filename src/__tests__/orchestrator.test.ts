@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtemp, rm } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdir, writeFile, readFile, mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -840,6 +841,146 @@ describe("handleCommand WeChat processing ack", () => {
       expect.stringContaining("ON (Fast)"),
     );
     expect(platform.sendRawCard).not.toHaveBeenCalled();
+  });
+
+  describe("worktree commands", () => {
+    const sid = "wt-existing";
+    let repo: string;
+    let platform: PlatformAdapter;
+    let calls: { id: string; text: string; cwd: string }[];
+    let verify: ReturnType<typeof vi.fn>;
+    const send = (text: string) => handleCommand(platform, text, "wt-chat", "owner", Date.now(), "group");
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8", windowsHide: true }).trim();
+    beforeEach(async () => {
+      vi.useRealTimers();
+      repo = join(tempDir, "demo repo");
+      await mkdir(repo);
+      git("init", "-q", "-b", "trunk");
+      await writeFile(join(repo, "base"), "committed");
+      git("add", "base");
+      git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "base");
+      await writeFile(join(repo, "base"), "dirty");
+      platform = mockPlatform("feishu");
+      platform.extractSessionInfo = vi.fn(() => ({ sessionId: sid, tool: "codex" }));
+      calls = [];
+      verify = vi.fn(async () => {});
+      _setAdapterForToolForTest("codex", {
+        ...mockAdapter("new-sid"),
+        getSessionInfo: async (id: string) => ({ sessionId: id, cwd: repo }),
+        verifyWorktree: verify,
+        prompt: async function* (id, text, cwd) {
+          calls.push({ id, text, cwd });
+          yield { type: "assistant", blocks: [{ type: "text", text: "ok" }] };
+        },
+      });
+    });
+
+    it("creates, lists and switches without changing native identity or dirty files", async () => {
+      await send("/wt new physics");
+      const target = join(tempDir, "demo repo-worktrees", "physics");
+      expect(verify).toHaveBeenCalledWith(sid, target);
+      expect(await readFile(join(target, "base"), "utf8")).toBe("committed");
+      expect(await readFile(join(repo, "base"), "utf8")).toBe("dirty");
+      expect(git("branch", "--show-current")).toBe("trunk");
+      await send("/wt list");
+      expect(platform.sendText).toHaveBeenCalledWith("wt-chat", expect.stringContaining("physics"));
+      resetBindingState();
+      await send("continue");
+      expect(calls[0]).toMatchObject({ id: sid, cwd: target });
+      expect(calls[0].text).toContain(target);
+      await send("/wt main");
+      await send("back");
+      expect(calls[1]).toMatchObject({ id: sid, cwd: repo });
+      await send("/wt use phys");
+      await send("forward");
+      expect(calls[2]).toMatchObject({ id: sid, cwd: target });
+      expect(platform.createGroup).not.toHaveBeenCalled();
+    }, 30000);
+
+    it("rejects traversal, invalid refs and busy sessions before creating a branch", async () => {
+      await send("/wt new ../escape");
+      await send("/wt new --force");
+      activePrompts.set(sid, { controller: new AbortController(), stopped: false, startTime: Date.now() });
+      try { await send("/wt new busy"); } finally { activePrompts.delete(sid); }
+      expect(git("branch", "--format=%(refname:short)")).toBe("trunk");
+      expect(calls).toHaveLength(0);
+      expect(platform.sendText).toHaveBeenCalledWith("wt-chat", expect.stringContaining("空闲"));
+    });
+
+    it("keeps old binding when resume fails and refuses ambiguous names", async () => {
+      verify.mockRejectedValueOnce(new Error("resume refused"));
+      await send("/wt new photo");
+      expect(platform.sendText).toHaveBeenCalledWith("wt-chat", expect.stringContaining("resume refused"));
+      await send("check");
+      expect(calls[0].cwd).toBe(repo);
+      git("worktree", "add", "-q", "-b", "phone", join(tempDir, "phone"));
+      await send("/wt use pho");
+      expect(platform.sendText).toHaveBeenCalledWith("wt-chat", expect.stringContaining("多个"));
+      expect(verify).toHaveBeenCalledTimes(1);
+    });
+
+    it("queues one authorized RPC handoff and continues in the same session after turn completion", async () => {
+      const { handleWorktreeRequest } = await import("../worktree-rpc.ts");
+      const { issueAgentCapabilityGrant } = await import("../agent-capability-grants.ts");
+      const { Readable } = await import("node:stream");
+      const grant = issueAgentCapabilityGrant(sid);
+      const request = async (secret = grant) => {
+        const req = Object.assign(Readable.from([Buffer.from(JSON.stringify({
+          session_id: sid, grant: secret, name: "rpc", prompt: "continue here",
+        }))]), { url: "/api/agent/worktree/create", method: "POST", headers: {} });
+        let code = 0;
+        await handleWorktreeRequest(req as any, { writeHead(n: number) { code = n; }, end() {} } as any);
+        return code;
+      };
+      const codes: number[] = [];
+      _setAdapterForToolForTest("codex", {
+        ...mockAdapter(sid), verifyWorktree: verify,
+        getSessionInfo: async id => ({ sessionId: id, cwd: repo }),
+        prompt: async function* (id, text, cwd) {
+          calls.push({ id, text, cwd });
+          if (calls.length === 1) codes.push(await request());
+          if (calls.length === 2) {
+            codes.push(await request("bad"), await request(), await request(), verify.mock.calls.length);
+          }
+          if (calls.length === 3) codes.push(await request());
+          yield { type: "assistant", blocks: [{ type: "text", text: "ok" }] };
+        },
+      });
+      await send("/ask check");
+      await send("move and continue");
+      expect(codes).toEqual([403, 403, 202, 409, 0, 409]);
+      expect(calls).toHaveLength(3);
+      expect(calls[2]).toMatchObject({ id: sid, cwd: join(tempDir, "demo repo-worktrees", "rpc") });
+      expect(calls[2].text).toContain("continue here");
+      expect(await request()).toBe(403);
+    }, 30000);
+
+    it("requires direct confirmation to share an occupied worktree", async () => {
+      const other = join(tempDir, "second");
+      git("worktree", "add", "-q", "-b", "side", other);
+      await recordSessionRegistry({ chatId: "peer", tool: "codex", sessionId: "other", lastCwd: other });
+      await send("/wt use side");
+      expect(verify).not.toHaveBeenCalled();
+      expect(platform.sendText).toHaveBeenCalledWith("wt-chat", expect.stringContaining("--share"));
+      await send("/wt use side --share");
+      expect(verify).toHaveBeenCalledWith(sid, other);
+    }, 30000);
+
+    it("does not create anything when verification is unavailable", async () => {
+      _setAdapterForToolForTest("codex", mockAdapter(sid));
+      await send("/wt new nope");
+      expect(platform.sendText).toHaveBeenCalledWith("wt-chat", expect.stringContaining("无法验证"));
+      expect(git("branch", "--format=%(refname:short)")).toBe("trunk");
+    });
+
+    it("delegates a new group and keeps the originating workspace", async () => {
+      await send("/new codex --wt render");
+      expect(platform.createGroup).toHaveBeenCalledWith(expect.any(String), ["owner"]);
+      expect((await loadSessionRegistryForBinding())["feishu-group"].sessionId).toBe("new-sid");
+      expect(git("worktree", "list", "--porcelain")).toContain("refs/heads/render");
+      await send("still here");
+      expect(calls[0]).toMatchObject({ id: sid, cwd: repo });
+    });
   });
 
   describe("person command", () => {

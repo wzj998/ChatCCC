@@ -160,6 +160,7 @@ export interface ToolProcessInfo {
 export type CodexGoalStart = { action: "set"; objective: string } | { action: "resume" };
 
 export interface ToolPromptOptions {
+  strictWorktree?: boolean;
   codexGoal?: CodexGoalStart;
   /** Provider-reported goal state; never infer success from assistant prose. */
   onGoalStatus?: (status: string) => void;
@@ -195,6 +196,8 @@ export interface ToolPromptOptions {
 // ---------------------------------------------------------------------------
 
 export interface ToolAdapter {
+  /** Must check native identity without sending a task or starting a new session. */
+  verifyWorktree?(sessionId: string, cwd: string): Promise<void>;
   /** 日志/展示用名称，如 "Claude" */
   readonly displayName: string;
 

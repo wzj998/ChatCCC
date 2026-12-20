@@ -12,6 +12,7 @@
 // /plan、/ask 命令退化为只读沙箱（对应旧 exec 的 --sandbox read-only）。
 // =============================================================================
 
+import { samePath } from "../git-worktree.ts";
 import { createTurnCompletion } from "./turn-completion.ts";
 import { ensureCliSessionReleased } from "./managed-cli-process.ts";
 import { existsSync, readFileSync } from "node:fs";
@@ -222,6 +223,21 @@ async function initializeCodexClient(client: JsonRpcClient): Promise<void> {
   client.notify("initialized");
 }
 
+// Warm app-server threads may ignore cwd changes on resume. Drop only this
+// connection's subscription and require the same thread AND the target path.
+async function resumeAt(client: JsonRpcClient, threadId: string, cwd: string, settings: object = {}) {
+  for (const delay of [0, 400, 1000]) {
+    if (delay) {
+      await client.request("thread/unsubscribe", { threadId }, 5000);
+      await new Promise(resolve => setTimeout(resolve, delay));
+    }
+    const result = await client.request("thread/resume", { ...settings, threadId, cwd, excludeTurns: true }, 30000);
+    if (result.thread?.id !== threadId) throw new Error("Codex 未恢复原线程。");
+    if (result.cwd && samePath(result.cwd, cwd)) return;
+  }
+  throw new Error("Codex 未确认目标目录，已停止。");
+}
+
 function describeGoal(goal?: ThreadGoal | null): string {
   if (!goal) return "当前 Codex 线程没有目标。";
   const lines = [`Codex 目标状态：${goal.status}`];
@@ -259,6 +275,20 @@ class CodexAdapter implements ToolAdapter {
     return { sessionId };
   }
 
+  async verifyWorktree(sessionId: string, cwd: string): Promise<void> {
+    const meta = await this.metaStore.get(sessionId);
+    if (!meta?.threadId) throw new Error("缺少原 Codex 线程，请先在本会话完成一轮对话。");
+    await ensureCliSessionReleased(sessionId);
+    const port = await CodexAppServerManager.get().ensureStarted(detectCodexCommand());
+    const client = await JsonRpcClient.connect("ws://127.0.0.1:" + port);
+    try {
+      await initializeCodexClient(client);
+      await resumeAt(client, meta.threadId, cwd);
+    } finally {
+      client.close();
+    }
+  }
+
   async controlGoal(sessionId: string, action: GoalControl): Promise<string> {
     const threadId = (await this.metaStore.get(sessionId))?.threadId;
     if (!threadId) return describeGoal();
@@ -290,6 +320,7 @@ class CodexAdapter implements ToolAdapter {
     await ensureCliSessionReleased(sessionId);
     const meta = await this.metaStore.get(sessionId);
     const threadId = meta?.threadId;
+    if (options?.strictWorktree && !threadId) throw new Error("原 Codex 线程已丢失，拒绝创建新线程。");
     const isFirstPrompt = !threadId;
 
     const cmd = parseUserCommand(userText);
@@ -386,17 +417,17 @@ class CodexAdapter implements ToolAdapter {
         const r = await client.request("thread/start", threadParams, 60000);
         threadIdResolved = r.thread?.id as string;
         if (threadIdResolved) {
-          void this.metaStore.setThreadId(sessionId, threadIdResolved).catch(() => {});
+          await this.metaStore.setThreadId(sessionId, threadIdResolved);
         }
       } else {
         try {
-          await client.request(
-            "thread/resume",
-            { threadId: threadId as string, excludeTurns: true, ...threadParams },
-            60000,
-          );
+          if (options?.strictWorktree) {
+            await resumeAt(client, threadId, cwd, threadParams);
+          } else {
+            await client.request("thread/resume", { threadId, excludeTurns: true, ...threadParams }, 60000);
+          }
         } catch (err) {
-          if (goalCommand) throw err;
+          if (goalCommand || options?.strictWorktree) throw err;
           // 存量 threadId 在磁盘上不可恢复（被清理/损坏）→ 回退到新建线程
           console.warn(
             `[Codex] thread/resume 失败，回退到新线程: ${(err as Error).message}`,
@@ -404,7 +435,7 @@ class CodexAdapter implements ToolAdapter {
           const r = await client.request("thread/start", threadParams, 60000);
           threadIdResolved = r.thread?.id as string;
           if (threadIdResolved) {
-            void this.metaStore.setThreadId(sessionId, threadIdResolved).catch(() => {});
+            await this.metaStore.setThreadId(sessionId, threadIdResolved);
           }
         }
       }
@@ -425,6 +456,7 @@ class CodexAdapter implements ToolAdapter {
           "turn/start",
           {
             threadId: threadIdResolved,
+            ...(options?.strictWorktree ? { cwd } : {}),
             input: [
               { type: "text", text: buildCodexPromptText(userText), text_elements: [] },
             ] satisfies CodexUserInputText[],
