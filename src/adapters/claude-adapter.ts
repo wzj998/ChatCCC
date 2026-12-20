@@ -12,6 +12,7 @@ import type {
   UnifiedStreamMessage,
 } from "./adapter-interface.ts";
 import { parseUserCommand } from "./adapter-interface.ts";
+import { samePath } from "../git-worktree.ts";
 import { createTurnCompletion } from "./turn-completion.ts";
 import { sanitizeTerminalErrorDetail } from "../terminal-error.ts";
 import { CHATCCC_PORT, config, PROJECT_ROOT, RAW_STREAM_LOGS_DIR } from "../config.ts";
@@ -648,6 +649,7 @@ class ClaudeAdapter implements ToolAdapter {
 
     const sdk = await loadClaudeSdkModule();
 
+    if (options?.strictWorktree) await this.verifyWorktree(sessionId, cwd);
     const session = sdk.unstable_v2_resumeSession(
       sessionId,
       toSdkSessionOptions(buildSdkOptions({
@@ -691,6 +693,8 @@ class ClaudeAdapter implements ToolAdapter {
         const msg = raw;
         rawLog?.writeLine(safeRawStreamJson(msg));
         if (msg.type === "system" && msg.subtype === "init" && msg.session_id) {
+          if (options?.strictWorktree && (msg.session_id !== sessionId || !msg.cwd || !samePath(msg.cwd, cwd)))
+            throw new Error("Claude 未确认原会话和工作目录。");
           const meta: { cwd?: string; model?: string } = {};
           if (msg.cwd) meta.cwd = msg.cwd;
           if (msg.model) meta.model = msg.model;
@@ -725,6 +729,12 @@ class ClaudeAdapter implements ToolAdapter {
         keep: rawLogConfig.keepCompleted || abortController.signal.aborted || !completed,
       });
     }
+  }
+
+  async verifyWorktree(sessionId: string, cwd: string): Promise<void> {
+    const sdk = await loadClaudeSdkModule();
+    const info = await sdk.getSessionInfo(sessionId, { dir: cwd });
+    if (info?.sessionId !== sessionId) throw new Error("Claude SDK 无法在目标目录找到原会话，未切换。");
   }
 
   async getSessionInfo(sessionId: string): Promise<SessionInfo | undefined> {

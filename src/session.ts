@@ -1,6 +1,10 @@
 import { readFile, writeFile, mkdir, rename, unlink } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { personContext, type Person } from "./agent-team/person.ts";
+import { executeWorktree, location, switchingWorktree } from "./worktree-service.ts";
+import { checkLocation } from "./git-worktree.ts";
+import type { WorktreeTurn } from "./worktree-rpc.ts";
+import { isSafeMaintenanceAdmissionClosed } from "./safe-maintenance.ts";
 import { ThenQueue } from "./then-queue.ts";
 import { createManagedGoalRunner, isManagedGoalTool } from "./managed-goal.ts";
 import { beginSafeMaintenanceTrackedWork } from "./safe-maintenance.ts";
@@ -533,9 +537,9 @@ export function getPlatformForChat(chatId: string): PlatformAdapter | null {
 
 function imSkillNamesForPlatform(platform: PlatformAdapter): string[] {
   if (platform.kind === "wechat") {
-    return ["wechat-image-skill", "wechat-file-skill", "wechat-video-skill"];
+    return ["wechat-image-skill", "wechat-file-skill", "wechat-video-skill", "worktree-skill"];
   }
-  return ["feishu-skill"];
+  return ["feishu-skill", "worktree-skill"];
 }
 
 export let sessionGen = 0;
@@ -957,6 +961,7 @@ let sessionRegistryFile = SESSION_REGISTRY_FILE;
 
 export interface SessionRegistryUpdate {
   person?: Person;
+  lastCwd?: string;
   chatId: string;
   sessionId: string;
   tool: string;
@@ -978,6 +983,7 @@ export interface SessionRegistryUpdate {
 
 interface SessionRegistryRecord {
   person?: Person;
+  lastCwd?: string;
   chatId: string;
   sessionId: string;
   tool: string;
@@ -1074,6 +1080,7 @@ export function recordSessionRegistry(update: SessionRegistryUpdate): Promise<vo
       archivedAt: update.archivedAt === null ? undefined : update.archivedAt ?? existing?.archivedAt,
       namePolicy: update.namePolicy ?? existing?.namePolicy,
       person: update.person ?? existing?.person,
+      lastCwd: update.lastCwd ?? (existing?.sessionId === update.sessionId ? existing.lastCwd : undefined),
       turnCount: update.turnCount ?? existing?.turnCount ?? 0,
       lastContextTokens: update.lastContextTokens ?? existing?.lastContextTokens ?? 0,
       startTime: update.startTime ?? existing?.startTime ?? now,
@@ -1570,7 +1577,18 @@ export async function resumeAndPrompt(
 // runAgentSession — session 中心的 agent prompt（文件持久化 + display 解耦）
 // ---------------------------------------------------------------------------
 
+export function worktreeDirectory() {
+  return join(dirname(sessionRegistryFile), "worktrees");
+}
+
+export function worktreeBusy(id: string, tool: string) {
+  return isSessionRunning(id) || thenHandoffs.has(id) || hasQueuedMessage(id) || hasPendingInjection(id) ||
+    thenQueue.hasWork(id, tool) || (isManagedGoalTool(tool) && managedGoals.isRunning(id, tool));
+}
+
 interface RunAgentSessionOptions {
+  worktreeTurn?: WorktreeTurn;
+  afterSwitch?: boolean;
   thenTask?: boolean;
   observeGoal?: (status:string)=>void;
   /** Managed Goal owns continuation and stops on an uncertain turn outcome. */
@@ -1666,14 +1684,40 @@ export async function runAgentSession(
   let goalStatus: string | undefined = options.codexGoal || options.nativeGoal ? "unknown" : undefined;
   let result: SessionRunOutcome = "error";
   try {
+    if (switchingWorktree(sessionId)) {
+      await platform.sendText(chatId, "工作树切换中，请稍后重试。");
+      return result = "busy";
+    }
     if (goalStatus !== undefined) thenQueue.beginGoal(sessionId, tool);
+    const worktreeTurn: WorktreeTurn = {
+      source: { id: sessionId, tool, platform, chatId, openId: options.initiatorOpenId ?? "" },
+      readOnly: /^\s*\/(?:ask|plan)/i.test(userText) || !!options.managedGoal || !!options.nativeGoal || !!options.codexGoal,
+      allowSwitch: !options.afterSwitch && !options.autoRecovery && !options.thenTask,
+    };
     result = await runSessionTurn(sessionId, userText, platform, chatId, msgTimestamp, tool, traceId, {
+      worktreeTurn,
       ...options,
       observeGoal: (status) => {
         goalStatus = status;
         if (status === "active" || status === "unknown") thenQueue.beginGoal(sessionId, tool);
       },
     });
+    const task = worktreeTurn.pending;
+    if (task && result === "done" && goalStatus === undefined) {
+      try {
+        if (isSafeMaintenanceAdmissionClosed()) throw new Error("正在维护。");
+        const message = await executeWorktree(worktreeTurn.source, task);
+        const notice = platform.sendText(chatId, message).catch(() => {});
+        if (task.prompt) {
+          result = await runAgentSession(sessionId, task.prompt, platform, chatId, Date.now(), tool,
+            traceId, { initiatorOpenId: options.initiatorOpenId, afterSwitch: true });
+        }
+        await notice;
+      } catch (err) {
+        await platform.sendText(chatId, "工作树切换或续跑失败：" + (err as Error).message).catch(() => {});
+        result = "error";
+      }
+    }
     return result;
   } finally {
     if (!options.managedGoal && result !== "busy") {
@@ -1774,7 +1818,9 @@ async function runSessionTurn(
   try {
     adapter = getAdapterForTool(tool, sessionId);
     info = await adapter.getSessionInfo(sessionId);
-    cwd = info?.cwd ?? (await getDefaultCwd(_chatId));
+    var tree = await location(tool, sessionId);
+    if (tree) await checkLocation(tree);
+    cwd = tree?.cwd ?? info?.cwd ?? (await getDefaultCwd(_chatId));
     if (tid) logTrace(tid, "SESSION_START", { sessionId, tool, cwd, turn: (sessionInfoMap.get(_chatId)?.turnCount ?? 0) + 1 });
     console.log(
       `[${ts()}] Running ${adapter.displayName} session: ${sessionId} (${formatToolConfigForLog(tool, info?.model, sessionId)}, cwd=${cwd})`
@@ -1793,6 +1839,7 @@ async function runSessionTurn(
       open_id: options.initiatorOpenId,
       agent_capability_grant: agentCapabilityGrant,
       im_skills_cache_dir: imSkillsCacheDir,
+      worktree_url: "http://127.0.0.1:" + CHATCCC_PORT + "/api/agent/worktree",
       delegate_task_url: `http://127.0.0.1:${CHATCCC_PORT}/api/agent/delegate-task`,
       set_cwd_url: `http://127.0.0.1:${CHATCCC_PORT}/api/agent/set-cwd`,
       send_image_url: `http://127.0.0.1:${CHATCCC_PORT}/api/agent/send-image`,
@@ -1810,6 +1857,7 @@ async function runSessionTurn(
     const binding = platform.kind === "feishu" ? (await loadSessionRegistry(true))[_chatId] : undefined;
     const person = binding?.sessionId === sessionId && binding.tool === tool ? binding.person : undefined;
     var userTextWithCapabilities = [
+      ...(tree ? ["[ChatCCC 工作树] 当前目录：" + cwd + "。以此为准，重新检查相对路径和项目规则，不沿用旧绝对路径。", ""] : []),
       ...(person ? [personContext(person), ""] : []),
       ...(imSkillsPrompt ? [imSkillsPrompt, ""] : []),
       "[User message]",
@@ -1817,6 +1865,7 @@ async function runSessionTurn(
       "[/User message]",
     ].join("\n");
   } catch (preambleErr) {
+    resourceMonitor.off("stuck", onResourceStuck);
     // 准备工作失败，清理活跃标记，避免"僵尸"活跃状态阻塞后续消息
     activePrompts.delete(sessionId);
     throw preambleErr;
@@ -1850,6 +1899,7 @@ async function runSessionTurn(
 
   await recordSessionRegistry({
     chatId: _chatId,
+    lastCwd: cwd,
     sessionId,
     tool,
     turnCount: nextTurnCount,
@@ -2088,7 +2138,10 @@ async function runSessionTurn(
   try {
     // 供 onInjectionRejected 退回的“最后一条已取出但未成功注入”的消息
     const injectionState: { lastShifted: QueuedMessage | null } = { lastShifted: null };
+    const currentTurn = activePrompts.get(sessionId);
+    if (currentTurn) currentTurn.worktree = options.worktreeTurn;
     for await (const unifiedMsg of adapter.prompt(sessionId, userTextWithCapabilities, cwd, controller.signal, {
+      strictWorktree: Boolean(tree),
       ...(tool === "codex" && options.codexGoal ? { codexGoal: options.codexGoal } : {}),
       ...(tool === "antigravity" && options.nativeGoal ? { nativeGoal: options.nativeGoal } : {}),
       ...(tool === "antigravity" ? { onNativeGoalMode: () => { nativeGoalTurn = true; options.observeGoal?.("unknown"); } } : {}),

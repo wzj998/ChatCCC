@@ -5,6 +5,27 @@ import { CodexAppServerManager, JsonRpcClient } from "../adapters/codex-app-serv
 afterEach(() => vi.restoreAllMocks());
 
 describe("Codex goal integration", () => {
+  it("never creates a replacement thread on worktree resume failure", async () => {
+    const request = vi.fn(async (method: string) => {
+      if (method === "thread/resume") throw new Error("resume refused");
+      return {};
+    });
+    vi.spyOn(CodexAppServerManager, "get").mockReturnValue({
+      ensureStarted: async () => 12345,
+    } as unknown as CodexAppServerManager);
+    vi.spyOn(JsonRpcClient, "connect").mockResolvedValue({
+      request, notify: vi.fn(), close: vi.fn(),
+    } as unknown as JsonRpcClient);
+    const adapter = createCodexAdapter({ metaStore: {
+      get: async () => ({ cwd: process.cwd(), threadId: "existing" }), set: async () => {}, setThreadId: async () => {},
+    } });
+    await expect(adapter.verifyWorktree("sid", process.cwd())).rejects.toThrow("resume refused");
+    await expect(async () => {
+      for await (const _ of adapter.prompt("sid", "go", process.cwd(), undefined, { strictWorktree: true })) {}
+    }).rejects.toThrow("resume refused");
+    expect(request.mock.calls.some(([method]) => method === "thread/start")).toBe(false);
+  });
+
   it("distinguishes controls from objectives and matches only the goal command", () => {
     expect(parseCodexGoalCommand("/goalkeeper")).toBeNull();
     expect(parseCodexGoalCommand("/goal")).toEqual({ action: "get" });

@@ -104,6 +104,7 @@ export function hasAutoRecoveryReservation(sessionId: string): boolean {
 // ---------------------------------------------------------------------------
 
 export interface ActivePrompt {
+  worktree?: import("./worktree-rpc.ts").WorktreeTurn;
   controller: AbortController;
   stopped: boolean;
   startTime: number;

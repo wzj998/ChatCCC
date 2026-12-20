@@ -94,6 +94,10 @@ describe("Antigravity ACP adapter", () => {
       params: { sessionId, prompt: [{ type: "text", text: input }] },
     });
     expect(spawn).toHaveBeenLastCalledWith("agy", readOnly ? ["acp", "--sandbox"] : ["acp", "--dangerously-skip-permissions"], expect.objectContaining({ cwd, shell: false }));
+    const next = cwd + "-worktree";
+    await adapter.verifyWorktree!(sessionId, next);
+    expect(requests.at(-1)).toEqual({ method: "session/resume", params: { sessionId, cwd: next, mcpServers: [] } });
+    expect(requests.filter(r => r.method === "session/new")).toHaveLength(1);
   });
 });
 

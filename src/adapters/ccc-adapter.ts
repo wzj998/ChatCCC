@@ -93,6 +93,12 @@ export function createCccAdapter(options: CccAdapterOptions = {}): ToolAdapter {
       return { sessionId };
     },
 
+    async verifyWorktree(sessionId) {
+      const id = normalizeBuiltinSessionId(sessionId);
+      if (getBuiltinContextSession(id, options.contextDir)?.sessionId !== id)
+        throw new Error("找不到原 DeepCCC 上下文。");
+    },
+
     async *prompt(
       sessionId: string,
       userText: string,
@@ -101,6 +107,8 @@ export function createCccAdapter(options: CccAdapterOptions = {}): ToolAdapter {
       _promptOptions?: ToolPromptOptions,
     ): AsyncIterable<UnifiedStreamMessage> {
       const normalizedSessionId = normalizeBuiltinSessionId(sessionId);
+      if (_promptOptions?.strictWorktree && !getBuiltinContextSession(normalizedSessionId, options.contextDir))
+        throw new Error("DeepCCC 上下文已丢失，已停止。");
       const session = new ChatSession(
         chatConfig,
         toChatSessionOptions(normalizedSessionId, cwd, options),

@@ -178,6 +178,17 @@ export function createAntigravityAdapter({
       }
     },
 
+    async verifyWorktree(sessionId, cwd) {
+      await ensureCliSessionReleased(sessionId);
+      const connection = connect(cwd, AbortSignal.timeout(30000), undefined, sessionId);
+      try {
+        await connection.initialize();
+        await connection.peer.request(agent.session.resume, { sessionId, cwd, mcpServers: [] });
+      } finally {
+        await connection.dispose();
+      }
+    },
+
     async *prompt(sessionId, userText, cwd, signal, options) {
       await ensureCliSessionReleased(sessionId);
       if (running.has(sessionId)) throw new Error("Antigravity 会话仍在执行。");

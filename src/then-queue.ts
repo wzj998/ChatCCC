@@ -225,6 +225,11 @@ export class ThenQueue {
 
   // Only armed work participates in safe maintenance. Recovered and paused
   // queues remain on disk and never prevent an intentional maintenance restart.
+  hasWork(id: string, tool: string): boolean {
+    const q = this.load({ sessionId: id, tool, chatId: "", openId: "", platform: "" }, keyOf(id, tool));
+    return this.goals.has(keyOf(id, tool)) || Boolean(q.running || q.goalPending || q.items.length);
+  }
+
   pendingSessions(): string[] {
     return [...this.queues.values()]
       .filter((q) => !q.paused && !q.goalPending && (q.running || q.items.length))
