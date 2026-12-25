@@ -213,6 +213,8 @@ export interface DisplayCardState {
   lastSentFinalReply?: string;
   /** Liveness animation counter; the explicit activity header conveys Agent state. */
   dotCount: number;
+  /** Consecutive display ticks where stream-state read returned null. */
+  missingStateCount?: number;
 }
 
 export const displayCards = new Map<string, DisplayCardState>();

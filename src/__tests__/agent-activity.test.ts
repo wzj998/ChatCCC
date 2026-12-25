@@ -104,4 +104,99 @@ describe("agent activity", () => {
   it("formats longer elapsed time without decorative animation", () => {
     expect(formatAgentActivityTitle({ kind: "thinking", startedAt: 1_000 }, 74_000)).toBe("思考中 · 1分13秒");
   });
+
+  it.each([
+    { label: "Antigravity IsDaemon", input: { CommandLine: "npm run dev", IsDaemon: true } },
+    { label: "Claude run_in_background", input: { command: "npm run dev", run_in_background: true } },
+    { label: "DeepCCC runInBackground", input: { command: "npm run dev", runInBackground: true } },
+    { label: "Cursor/Codex/DSH background", input: { command: "npm run dev", is_background: true } },
+    { label: "generic background flag", input: { command: "npm run dev", background: true } },
+  ])("does not let $label daemon tools pin the activity header or clobber foreground tools", ({ input }) => {
+    const tracker = createAgentActivityTracker(1_000);
+
+    // Daemon launches and shows briefly while no foreground tool is running
+    expect(updateAgentActivity(tracker, {
+      type: "tool_use",
+      id: "daemon-1",
+      name: "npm run dev",
+      input,
+    }, 2_000)).toBe(true);
+    expect(formatAgentActivityTitle(tracker.activity, 4_000)).toBe("正在执行 npm run dev · 2秒");
+
+    // Foreground tool starts -> must show foreground tool cleanly (not "npm run dev 等 2 项")
+    expect(updateAgentActivity(tracker, {
+      type: "tool_use",
+      id: "fg-read",
+      name: "Read",
+      input: { path: "src/main.ts" },
+    }, 5_000)).toBe(true);
+    expect(formatAgentActivityTitle(tracker.activity, 8_000)).toBe("正在执行 Read · 3秒");
+
+    // Foreground tool finishes -> transitions to processing (does NOT snap back to npm run dev)
+    expect(updateAgentActivity(tracker, {
+      type: "tool_result",
+      tool_use_id: "fg-read",
+      content: "ok",
+    }, 9_000)).toBe(true);
+    expect(formatAgentActivityTitle(tracker.activity, 11_000)).toBe("正在处理工具结果 · 2秒");
+
+    // Model thinks & starts another foreground tool
+    expect(updateAgentActivity(tracker, { type: "agent_progress", phase: "reasoning" }, 12_000)).toBe(true);
+    expect(formatAgentActivityTitle(tracker.activity, 15_000)).toBe("思考中 · 3秒");
+
+    expect(updateAgentActivity(tracker, {
+      type: "tool_use",
+      id: "fg-test",
+      name: "npm test",
+      input: { command: "npm test" },
+    }, 16_000)).toBe(true);
+    expect(formatAgentActivityTitle(tracker.activity, 20_000)).toBe("正在执行 npm test · 4秒");
+
+    // Late daemon tool_result arrives while fg-test is running -> must NOT pop fg-test!
+    expect(updateAgentActivity(tracker, {
+      type: "tool_result",
+      tool_use_id: "daemon-1",
+      content: "terminated",
+      is_error: true,
+    }, 21_000)).toBe(false);
+    expect(formatAgentActivityTitle(tracker.activity, 24_000)).toBe("正在执行 npm test · 8秒");
+  });
+
+  it("demotes implicitly backgrounded tools once foreground reasoning or text resumes", () => {
+    const tracker = createAgentActivityTracker(1_000);
+
+    // Command started without IsDaemon (e.g., WaitMsBeforeAsync exceeded into background task)
+    updateAgentActivity(tracker, {
+      type: "tool_use",
+      id: "async-cmd",
+      name: "long-build",
+      input: { CommandLine: "npm run build", WaitMsBeforeAsync: 5000 },
+    }, 2_000);
+    expect(formatAgentActivityTitle(tracker.activity, 12_000)).toBe("正在执行 long-build · 10秒");
+
+    // Claude input_json_delta emits agent_progress(responding) -> must NOT prematurely demote active tool
+    expect(updateAgentActivity(tracker, { type: "agent_progress", phase: "responding" }, 13_000)).toBe(false);
+    expect(formatAgentActivityTitle(tracker.activity, 14_000)).toBe("正在执行 long-build · 12秒");
+
+    // Model resumes reasoning while async-cmd is still running in background -> demotes async-cmd
+    expect(updateAgentActivity(tracker, { type: "agent_progress", phase: "reasoning" }, 15_000)).toBe(true);
+    expect(formatAgentActivityTitle(tracker.activity, 18_000)).toBe("思考中 · 3秒");
+
+    // Next foreground tool runs cleanly without being shadowed by async-cmd
+    expect(updateAgentActivity(tracker, {
+      type: "tool_use",
+      id: "fg-edit",
+      name: "Edit",
+      input: {},
+    }, 19_000)).toBe(true);
+    expect(formatAgentActivityTitle(tracker.activity, 22_000)).toBe("正在执行 Edit · 3秒");
+
+    // Late async-cmd completion does not clobber Edit
+    expect(updateAgentActivity(tracker, {
+      type: "tool_result",
+      tool_use_id: "async-cmd",
+      content: "done",
+    }, 23_000)).toBe(false);
+    expect(formatAgentActivityTitle(tracker.activity, 25_000)).toBe("正在执行 Edit · 6秒");
+  });
 });
