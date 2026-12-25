@@ -806,10 +806,12 @@ function buildAdapterCacheKey(
     : base;
 }
 
-export function getAdapterForTool(tool: string, sessionId?: string): ToolAdapter {
-  const effectiveModel = getEffectiveModelForTool(tool, sessionId);
-  const effectiveEffort = getEffectiveEffortForTool(tool, sessionId);
-  const effectiveFastMode = getEffectiveFastModeForTool(tool, sessionId);
+function getAdapterForResolvedConfig(
+  tool: string,
+  effectiveModel: string,
+  effectiveEffort: string,
+  effectiveFastMode: boolean,
+): ToolAdapter {
   const cacheKey = buildAdapterCacheKey(
     tool,
     effectiveModel || "",
@@ -871,6 +873,13 @@ export function getAdapterForTool(tool: string, sessionId?: string): ToolAdapter
   }
   adapterCache.set(cacheKey, adapter);
   return adapter;
+}
+
+export function getAdapterForTool(tool: string, sessionId?: string): ToolAdapter {
+  const effectiveModel = getEffectiveModelForTool(tool, sessionId);
+  const effectiveEffort = getEffectiveEffortForTool(tool, sessionId);
+  const effectiveFastMode = getEffectiveFastModeForTool(tool, sessionId);
+  return getAdapterForResolvedConfig(tool, effectiveModel, effectiveEffort, effectiveFastMode);
 }
 
 // ---------------------------------------------------------------------------
@@ -1487,14 +1496,28 @@ export async function switchChatBinding(args: SwitchChatBindingArgs): Promise<Sw
  * Claude 显示 model/effort（来自环境变量）；Cursor 显示 model（运行时由
  * cursor-agent 决定，初次创建时尚未学习到，故显示占位）。
  */
-function formatToolConfigForLog(tool: string, sessionModel?: string, sessionId?: string): string {
-  if (tool === "antigravity") return process.env.GEMINI_API_KEY?.trim() ? "auth=Gemini API Key, protocol=ACP" : "auth=Google OAuth, protocol=ACP";
+function formatToolConfigForLog(
+  tool: string,
+  sessionModel?: string,
+  sessionId?: string,
+  sessionEffort?: string,
+): string {
+  if (tool === "antigravity") {
+    const auth = process.env.GEMINI_API_KEY?.trim() ? "auth=Gemini API Key, protocol=ACP" : "auth=Google OAuth, protocol=ACP";
+    const m = sessionModel ?? getEffectiveModelForTool(tool, sessionId);
+    const e = sessionEffort ?? getEffectiveEffortForTool(tool, sessionId);
+    const extra = [
+      ...(m.trim() ? [`model=${m.trim()}`] : []),
+      ...(e.trim() ? [`effort=${e.trim()}`] : []),
+    ];
+    return extra.length > 0 ? `${auth}, ${extra.join(", ")}` : auth;
+  }
   if (tool === "cursor") {
-    return `model=${sessionModel ?? "(由 cursor-agent 决定，init 事件后学习)"}`;
+    return `model=${sessionModel || "(由 cursor-agent 决定，init 事件后学习)"}`;
   }
   if (tool === "codex") {
-    const m = getEffectiveModelForTool(tool, sessionId);
-    const e = getEffectiveEffortForTool(tool, sessionId);
+    const m = sessionModel ?? getEffectiveModelForTool(tool, sessionId);
+    const e = sessionEffort ?? getEffectiveEffortForTool(tool, sessionId);
     const modelStr = m.trim() !== "" ? m : "(由 codex config.toml 决定)";
     const effortStr = e.trim() !== ""
       ? `effort=${e}`
@@ -1502,22 +1525,42 @@ function formatToolConfigForLog(tool: string, sessionModel?: string, sessionId?:
     return `model=${modelStr}, ${effortStr}, fast=${getEffectiveFastModeForTool(tool, sessionId) ? "on" : "off"}`;
   }
   if (tool === "ccc") {
-    const m = getEffectiveModelForTool(tool, sessionId);
+    const m = sessionModel ?? getEffectiveModelForTool(tool, sessionId);
     const modelStr = m.trim() !== "" ? m : "(not configured)";
     return `model=${modelStr}, baseURL=${config.ccc.DEEPSEEK_BASE_URL}`;
   }
   if (tool === "dsh") {
-    const model = getEffectiveModelForTool(tool, sessionId);
+    const model = sessionModel ?? getEffectiveModelForTool(tool, sessionId);
     return `model=${model || "(not configured)"}, baseURL=${config.dsh.baseUrl}`;
   }
-  return `model=${anthropicConfigDisplay(getModelForSession(sessionId))}, subagentModel=${anthropicConfigDisplay(CLAUDE_SUBAGENT_MODEL)}, effort=${anthropicConfigDisplay(getEffectiveEffortForTool(tool, sessionId))}`;
+  return `model=${anthropicConfigDisplay(sessionModel ?? getModelForSession(sessionId))}, subagentModel=${anthropicConfigDisplay(CLAUDE_SUBAGENT_MODEL)}, effort=${anthropicConfigDisplay(sessionEffort ?? getEffectiveEffortForTool(tool, sessionId))}`;
 }
 
-export async function initClaudeSession(tool: string, overrideCwd?: string, chatId?: string): Promise<{ sessionId: string; cwd: string }> {
+export interface InitSessionOverrides {
+  model?: string;
+  effort?: string;
+}
+
+export async function initClaudeSession(
+  tool: string,
+  overrideCwd?: string,
+  chatId?: string,
+  overrides?: InitSessionOverrides,
+): Promise<{ sessionId: string; cwd: string }> {
   const cwd = overrideCwd ?? (await getDefaultCwd(chatId));
-  const adapter = getAdapterForTool(tool);
+  const modelOverride = overrides?.model?.trim() || undefined;
+  const effortOverride = overrides?.effort?.trim().toLowerCase() || undefined;
+  const effectiveModel = modelOverride ?? getEffectiveModelForTool(tool);
+  const effectiveEffort = effortOverride ?? getEffectiveEffortForTool(tool);
+  const effectiveFastMode = getEffectiveFastModeForTool(tool);
+  const adapter = getAdapterForResolvedConfig(
+    tool,
+    effectiveModel,
+    effectiveEffort,
+    effectiveFastMode,
+  );
   console.log(
-    `[${ts()}] [STEP 1/5] Creating ${adapter.displayName} session (${formatToolConfigForLog(tool)}, cwd=${cwd})`
+    `[${ts()}] [STEP 1/5] Creating ${adapter.displayName} session (${formatToolConfigForLog(tool, effectiveModel, undefined, effectiveEffort)}, cwd=${cwd})`
   );
 
   // Claude/Cursor 创建会话时需要先等待 SDK/CLI 的 init 事件。它们若在首个
@@ -1548,6 +1591,13 @@ export async function initClaudeSession(tool: string, overrideCwd?: string, chat
   }
   const sessionId = result.sessionId;
   console.log(`[${ts()}]   → sessionId: ${sessionId}`);
+
+  if (modelOverride) {
+    setSessionModelOverride(sessionId, modelOverride);
+  }
+  if (effortOverride) {
+    setSessionEffortOverride(sessionId, effortOverride);
+  }
 
   await saveSessionTool(sessionId, tool);
 
@@ -3260,14 +3310,20 @@ export async function getAllSessionsStatus(options: SessionsListOptions = {}): P
 // 注入一个内存 store + adapter，以验证 cursor 分支按 tool 取真实 model。
 // ---------------------------------------------------------------------------
 
-export function _setAdapterForToolForTest(tool: string, adapter: ToolAdapter): void {
-  adapterCache.set(tool, adapter);
+export function _setAdapterForToolForTest(
+  tool: string,
+  adapter: ToolAdapter,
+  overrides?: { model?: string; effort?: string; fastMode?: boolean },
+): void {
+  if (!overrides) {
+    adapterCache.set(tool, adapter);
+  }
   // 同时设置当前配置模型对应的 key（getAdapterForTool 会优先 lookup 含 model 的 key）
-  const effective = getEffectiveModelForTool(tool);
-  const effort = getEffectiveEffortForTool(tool);
-  const fastMode = getEffectiveFastModeForTool(tool);
+  const effective = overrides?.model ?? getEffectiveModelForTool(tool);
+  const effort = overrides?.effort ?? getEffectiveEffortForTool(tool);
+  const fastMode = overrides?.fastMode ?? getEffectiveFastModeForTool(tool);
   adapterCache.set(buildAdapterCacheKey(tool, effective || "", effort || "", fastMode), adapter);
-  if (effective) adapterCache.set(`${tool}:${effective}`, adapter);
+  if (effective && !overrides) adapterCache.set(`${tool}:${effective}`, adapter);
 }
 
 export function clearAdapterCache(): void {

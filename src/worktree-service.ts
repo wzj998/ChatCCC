@@ -4,6 +4,7 @@ import { dirname, isAbsolute, join, relative } from "node:path";
 import type { PlatformAdapter } from "./platform-adapter.ts";
 import { isAgentTool } from "./agent-tool.ts";
 import { getDefaultCwd, resolveDefaultAgentTool } from "./config.ts";
+import { validateDelegateEffort, validateDelegateModel } from "./agent-delegate-task-rpc.ts";
 import { getAdapterForTool, loadSessionRegistryForBinding, worktreeDirectory, worktreeBusy } from "./session.ts";
 import { getChatsForSession } from "./session-chat-binding.ts";
 import { checkLocation, createTree, inspectRepo, isDirty, samePath, selectTree, type Location } from "./git-worktree.ts";
@@ -20,6 +21,8 @@ export interface Request {
   name?: string;
   base?: string;
   tool?: string;
+  model?: string;
+  effort?: string;
   prompt?: string;
   share?: boolean;
 }
@@ -104,6 +107,8 @@ export async function executeWorktree(src: Source, req: Request): Promise<string
   if (!id && !delegate) throw new Error("请先在已有会话使用 /wt。");
   const agent = req.tool === "anti" ? "antigravity" : req.tool ?? resolveDefaultAgentTool();
   if (delegate && !isAgentTool(agent)) throw new Error("未知 Agent。");
+  const model = delegate ? validateDelegateModel(req.model, agent) : undefined;
+  const effort = delegate ? validateDelegateEffort(req.effort, agent) : undefined;
   const guard = async () => {
     if (worktreeBusy(id, tool)) throw new Error("请等会话空闲并清空待执行队列后再切换工作树。");
     const row = (await loadSessionRegistryForBinding())[chatId];
@@ -134,8 +139,17 @@ export async function executeWorktree(src: Source, req: Request): Promise<string
     if (delegate || req.action === "create") created = target.path;
     if (delegate) {
       const { delegateAgentTask } = await import("./agent-delegate-task.ts");
-      const result = await delegateAgentTask({ platform, tool: agent, cwd: target.path,
-        openIds: [openId], backgroundPrompt: true, promptText: req.prompt ?? "", chatNamePrefix: target.branch });
+      const result = await delegateAgentTask({
+        platform,
+        tool: agent,
+        cwd: target.path,
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
+        openIds: [openId],
+        backgroundPrompt: true,
+        promptText: req.prompt ?? "",
+        chatNamePrefix: target.branch,
+      });
       return "已创建独立会话 " + result.sessionId + " · " + target.path + "，原会话未切换。";
     }
     if (!change || !adapter?.verifyWorktree) throw new Error(help);

@@ -202,6 +202,83 @@ describe("agent delegate task RPC", () => {
     }
   });
 
+  it("forwards model, effort, and anti tool alias and returns them in the response", async () => {
+    mockDelegateAgentTask.mockResolvedValueOnce({
+      chatId: "chat-anti",
+      sessionId: "sid-anti",
+      tool: "antigravity",
+      cwd: "F:\\repo",
+      model: "claude-opus-5-5",
+      effort: "high",
+    });
+
+    const req = request({
+      tool: "anti",
+      model: " claude-opus-5-5 ",
+      effort: "HIGH",
+      cwd: "F:\\repo",
+      open_id: "ou-user",
+      prompt: "从头创建模型",
+    });
+    const res = response();
+
+    await handleAgentDelegateTaskRequest(req as never, res as never, platform());
+
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body)).toMatchObject({
+      ok: true,
+      chat_id: "chat-anti",
+      session_id: "sid-anti",
+      tool: "antigravity",
+      model: "claude-opus-5-5",
+      effort: "high",
+    });
+    expect(mockDelegateAgentTask).toHaveBeenCalledWith(expect.objectContaining({
+      tool: "antigravity",
+      model: "claude-opus-5-5",
+      effort: "high",
+      backgroundPrompt: true,
+      promptText: "从头创建模型",
+    }));
+  });
+
+  it("allows opting out of backgroundPrompt when background is false", async () => {
+    const req = request({
+      tool: "codex",
+      cwd: "F:\\repo",
+      open_id: "ou-user",
+      prompt: "task",
+      background: false,
+    });
+    const res = response();
+
+    await handleAgentDelegateTaskRequest(req as never, res as never, platform());
+
+    expect(res.statusCode).toBe(200);
+    expect(mockDelegateAgentTask).toHaveBeenCalledWith(expect.objectContaining({
+      backgroundPrompt: false,
+    }));
+  });
+
+  it("rejects invalid model, unsupported effort, and non-boolean background", async () => {
+    const badPayloads = [
+      { tool: "antigravity", model: 123, open_id: "ou-user" },
+      { tool: "antigravity", effort: "turbo", open_id: "ou-user" },
+      { tool: "cursor", effort: "high", open_id: "ou-user" },
+      { tool: "codex", background: "yes", open_id: "ou-user" },
+    ];
+
+    for (const body of badPayloads) {
+      const req = request(body);
+      const res = response();
+
+      await handleAgentDelegateTaskRequest(req as never, res as never, platform());
+
+      expect(res.statusCode).toBe(400);
+      expect(mockDelegateAgentTask).not.toHaveBeenCalled();
+    }
+  });
+
   it("builds prompt instructions for the delegate endpoint", () => {
     const prompt = buildAgentDelegateTaskCapabilityPrompt({
       url: `http://127.0.0.1:18080${AGENT_DELEGATE_TASK_PATH}`,
@@ -211,6 +288,8 @@ describe("agent delegate task RPC", () => {
 
     expect(prompt).toContain("POST http://127.0.0.1:18080/api/agent/delegate-task");
     expect(prompt).toContain('"tool":"claude|cursor|codex|ccc|dsh|antigravity"');
+    expect(prompt).toContain('"model":"optional model id"');
+    expect(prompt).toContain('"effort":"optional effort level"');
     expect(prompt).toContain('"cwd":"absolute working directory"');
     expect(prompt).toContain("project prompt injection and IM skills still apply");
     expect(prompt).toContain("Current working directory: F:/repo");
