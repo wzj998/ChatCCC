@@ -47,20 +47,50 @@ function getStreamStatePath(sessionId: string): string {
   return join(STREAMS_DIR, `${sessionId}.json`);
 }
 
+const RETRYABLE_FS_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+const RENAME_RETRY_DELAYS_MS = [10, 25, 50];
+const READ_RETRY_DELAYS_MS = [15, 35];
+
+function isRetryableFsError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  return typeof code === "string" && RETRYABLE_FS_CODES.has(code);
+}
+
+function isEnoentError(err: unknown): boolean {
+  return (err as NodeJS.ErrnoException | null)?.code === "ENOENT";
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export async function readStreamState(sessionId: string): Promise<StreamState | null> {
-  try {
-    const raw = await readFile(getStreamStatePath(sessionId), "utf-8");
-    const parsed = JSON.parse(raw) as StreamState;
-    if (parsed && typeof parsed.sessionId === "string") return parsed;
-    return null;
-  } catch {
-    return null;
+  const filePath = getStreamStatePath(sessionId);
+  for (let attempt = 0; attempt <= READ_RETRY_DELAYS_MS.length; attempt++) {
+    try {
+      const raw = await readFile(filePath, "utf-8");
+      const parsed = JSON.parse(raw) as StreamState;
+      if (parsed && typeof parsed.sessionId === "string") return parsed;
+      return null;
+    } catch (err) {
+      if (isEnoentError(err)) return null;
+      const retryable = err instanceof SyntaxError || isRetryableFsError(err);
+      if (!retryable || attempt >= READ_RETRY_DELAYS_MS.length) {
+        return null;
+      }
+      await sleep(READ_RETRY_DELAYS_MS[attempt]);
+    }
   }
+  return null;
 }
 
 // rename 的可注入实现——仅供测试模拟"Windows EPERM 降级"路径。
 // 生产代码使用 node:fs/promises.rename。
 let renameImpl: typeof rename = rename;
+
+/** 同一 sessionId 串行落盘，避免并发写互相覆盖 .tmp 或把旧快照写回覆盖新快照。 */
+const writeQueues = new Map<string, Promise<void>>();
+let tempFileSeq = 0;
 
 /**
  * 仅供单测：注入自定义 rename 实现以验证降级分支。
@@ -80,41 +110,69 @@ export function _resetRenameForTest(): void {
  * 为什么需要原子写：display loop 每 3 秒读一次 stream-state.json,而
  * runAgentSession 每 2 秒写一次。如果用 `writeFile(filePath, ...)` 直接
  * 覆盖,reader 在写入过程中读会拿到半截 JSON,JSON.parse 报错——虽然
- * readStreamState 包了 try/catch 返回 null 不会崩,但相当于"丢一帧"。
+ * readStreamState 包了重试 + try/catch 兜底不会崩,但会增加抖动。
  *
  * 实现：
- *   1) 先把内容写到 `<filePath>.tmp`（reader 不会读 .tmp）
- *   2) 再用 `rename` 把 .tmp 替换成正式文件——`rename` 在 POSIX 上是真原子
- *      操作,reader 任何时刻读到的都是某个完整的旧/新版本
- *
- * Windows 兼容性：Windows 上 `rename` 偶尔会因为目标文件正被 reader 打开
- * 抛 EPERM/EBUSY（实测罕见,但非零概率）。降级方案：直接 writeFile 覆盖
- * 真文件,这一帧可能被 reader 读到半截,但 readStreamState 的 try/catch 兜底
- * 会让 loop 跳过这一帧,2 秒后下次 write 大概率成功——比写盘失败丢数据好。
+ *   1) 按 sessionId 串行队列执行，并使用唯一临时文件名，避免同 session 并发写抢占 `.tmp`
+ *   2) 先把内容写到 `<filePath>.<pid>.<seq>.tmp`（reader 不会读 `.tmp`）
+ *   3) 再用 `rename` 把 `.tmp` 替换成正式文件；Windows 上遇瞬时 EPERM/EBUSY/EACCES
+ *      先短暂退避重试，避免偶发读锁立刻退化为非原子覆盖写
+ *   4) 若重试后仍失败，降级为直接 `writeFile` 覆盖并清理 `.tmp`
  */
-export async function writeStreamState(state: StreamState): Promise<void> {
+async function writeStreamStateOnce(state: StreamState): Promise<void> {
   const filePath = getStreamStatePath(state.sessionId);
   const payload = JSON.stringify(state, null, 2);
+  const tmpPath = `${filePath}.${process.pid}.${++tempFileSeq}.tmp`;
+  let tmpWritten = false;
   try {
     await mkdir(dirname(filePath), { recursive: true });
-    const tmpPath = filePath + ".tmp";
     await writeFile(tmpPath, payload, "utf-8");
-    try {
-      await renameImpl(tmpPath, filePath);
-    } catch (renameErr) {
-      // Windows 偶发 EPERM/EBUSY：rename 失败时降级为直接覆盖写。
-      // 此次写入失去原子性（reader 可能读到半截 JSON,但 readStreamState
-      // 的 try/catch 会兜底返回 null,只是丢一帧 display 更新）。
+    tmpWritten = true;
+    let lastRenameErr: unknown = null;
+    let renamed = false;
+    for (let attempt = 0; attempt <= RENAME_RETRY_DELAYS_MS.length; attempt++) {
+      try {
+        await renameImpl(tmpPath, filePath);
+        renamed = true;
+        break;
+      } catch (renameErr) {
+        lastRenameErr = renameErr;
+        if (!isRetryableFsError(renameErr) || attempt >= RENAME_RETRY_DELAYS_MS.length) {
+          break;
+        }
+        await sleep(RENAME_RETRY_DELAYS_MS[attempt]);
+      }
+    }
+    if (!renamed) {
+      // Windows 持续 EPERM/EBUSY：降级为直接覆盖写。
+      // 此次写入失去原子性（reader 可能读到半截 JSON，readStreamState 会短暂重试，
+      // display loop 在会话活跃期间也会保留卡片跳过本帧）。
       console.warn(
         `[${ts()}] [STREAM-STATE] rename failed for ${state.sessionId}, ` +
-          `fallback to overwrite: ${(renameErr as Error).message}`,
+          `fallback to overwrite: ${(lastRenameErr as Error).message}`,
       );
       await writeFile(filePath, payload, "utf-8");
-      // 尽力清理 .tmp,失败也无所谓——下次 write 会覆盖它
       await unlink(tmpPath).catch(() => {});
     }
   } catch (err) {
+    if (tmpWritten) {
+      await unlink(tmpPath).catch(() => {});
+    }
     console.error(`[${ts()}] Failed to write stream-state for ${state.sessionId}: ${(err as Error).message}`);
+  }
+}
+
+export async function writeStreamState(state: StreamState): Promise<void> {
+  const key = state.sessionId;
+  const previous = writeQueues.get(key) ?? Promise.resolve();
+  const current = previous.catch(() => {}).then(() => writeStreamStateOnce(state));
+  writeQueues.set(key, current);
+  try {
+    await current;
+  } finally {
+    if (writeQueues.get(key) === current) {
+      writeQueues.delete(key);
+    }
   }
 }
 

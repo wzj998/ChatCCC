@@ -26,9 +26,13 @@ interface ActiveTool {
   startedAt: number;
 }
 
+const MAX_BACKGROUND_TOOL_IDS = 256;
+
 export interface AgentActivityTracker {
   activity: AgentActivity;
   activeTools: Map<string, ActiveTool>;
+  /** Background/daemon or detached tool call IDs whose late tool_result must not hijack foreground state. */
+  backgroundToolIds: Set<string>;
   nextAnonymousToolId: number;
 }
 
@@ -36,8 +40,47 @@ export function createAgentActivityTracker(now = Date.now()): AgentActivityTrack
   return {
     activity: { kind: "starting", startedAt: now },
     activeTools: new Map(),
+    backgroundToolIds: new Set(),
     nextAnonymousToolId: 1,
   };
+}
+
+function recordBackgroundToolId(tracker: AgentActivityTracker, id: string): void {
+  if (!id) return;
+  tracker.backgroundToolIds.add(id);
+  while (tracker.backgroundToolIds.size > MAX_BACKGROUND_TOOL_IDS) {
+    const oldest = tracker.backgroundToolIds.values().next().value as string | undefined;
+    if (!oldest) break;
+    tracker.backgroundToolIds.delete(oldest);
+  }
+}
+
+/**
+ * Recognizes explicit background/daemon tool parameters across all supported agents:
+ * Antigravity (`IsDaemon`), Claude (`run_in_background`), DeepCCC (`runInBackground`),
+ * Cursor/Codex/DSH/MCP (`is_background`, `isBackground`, `background`, `daemon`, `detached`).
+ */
+function isBackgroundToolInput(input: unknown): boolean {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return false;
+  const rec = input as Record<string, unknown>;
+  return rec.IsDaemon === true
+    || rec.isDaemon === true
+    || rec.daemon === true
+    || rec.run_in_background === true
+    || rec.runInBackground === true
+    || rec.is_background === true
+    || rec.isBackground === true
+    || rec.background === true
+    || rec.detached === true;
+}
+
+function demoteActiveToolsToBackground(tracker: AgentActivityTracker): void {
+  for (const id of tracker.activeTools.keys()) {
+    if (!id.startsWith("anonymous:")) {
+      recordBackgroundToolId(tracker, id);
+    }
+  }
+  tracker.activeTools.clear();
 }
 
 function sameVisibleActivity(left: AgentActivity, right: AgentActivity): boolean {
@@ -65,23 +108,29 @@ function refreshToolActivity(tracker: AgentActivityTracker): boolean {
   });
 }
 
-function removeCompletedTool(tracker: AgentActivityTracker, toolUseId: string): void {
-  if (toolUseId && tracker.activeTools.delete(toolUseId)) return;
+function removeCompletedTool(tracker: AgentActivityTracker, toolUseId: string): boolean {
+  if (toolUseId && tracker.activeTools.delete(toolUseId)) return true;
 
   // Older adapters did not always include a tool ID. Prefer an anonymous entry;
   // if there is only one active call, it is still safe to match that result.
   const anonymousId = [...tracker.activeTools.keys()].find((id) => id.startsWith("anonymous:"));
   if (anonymousId) {
     tracker.activeTools.delete(anonymousId);
-  } else if (tracker.activeTools.size === 1) {
-    const onlyId = tracker.activeTools.keys().next().value as string | undefined;
-    if (onlyId) tracker.activeTools.delete(onlyId);
+    return true;
   }
+  if (tracker.activeTools.size === 1) {
+    const onlyId = tracker.activeTools.keys().next().value as string | undefined;
+    if (onlyId) {
+      tracker.activeTools.delete(onlyId);
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
  * Applies one normalized Agent event and returns whether the persisted activity
- * changed. Tool activity takes precedence while a tool call is still active.
+ * changed. Foreground tool calls take precedence until completed or detached.
  */
 export function updateAgentActivity(
   tracker: AgentActivityTracker,
@@ -89,23 +138,60 @@ export function updateAgentActivity(
   now = Date.now(),
 ): boolean {
   if (block.type === "tool_use") {
+    const toolName = block.name || "未知工具";
+    if (isBackgroundToolInput(block.input)) {
+      if (block.id) recordBackgroundToolId(tracker, block.id);
+      if (tracker.activeTools.size > 0) return false;
+      return setActivity(tracker, {
+        kind: "tool",
+        startedAt: now,
+        toolName,
+        toolCount: 1,
+      });
+    }
+
     const id = block.id || `anonymous:${tracker.nextAnonymousToolId++}`;
     const existing = tracker.activeTools.get(id);
     tracker.activeTools.set(id, {
       id,
-      name: block.name || "未知工具",
+      name: toolName,
       startedAt: existing?.startedAt ?? now,
     });
     return refreshToolActivity(tracker);
   }
 
   if (block.type === "tool_result") {
-    removeCompletedTool(tracker, block.tool_use_id);
+    if (block.tool_use_id && tracker.backgroundToolIds.delete(block.tool_use_id)) {
+      if (tracker.activeTools.size > 0) return false;
+      if (tracker.activity.kind === "tool") {
+        return setActivity(tracker, { kind: "processing", startedAt: now });
+      }
+      return false;
+    }
+    const removedForeground = removeCompletedTool(tracker, block.tool_use_id);
     if (tracker.activeTools.size > 0) return refreshToolActivity(tracker);
-    return setActivity(tracker, { kind: "processing", startedAt: now });
+    if (removedForeground || tracker.activity.kind === "tool") {
+      return setActivity(tracker, { kind: "processing", startedAt: now });
+    }
+    return false;
   }
 
-  if (tracker.activeTools.size > 0) return false;
+  if (tracker.activeTools.size > 0) {
+    // Claude streams `input_json_delta` as `agent_progress(responding)` while building
+    // parallel tool calls; keep foreground tools active for responding-only signals,
+    // but demote still-open tools whenever the model resumes reasoning, prose, or compaction
+    // (e.g. a command that detached into a background task after WaitMsBeforeAsync).
+    const resumedForegroundModelPhase =
+      block.type === "thinking"
+      || block.type === "redacted_thinking"
+      || (block.type === "agent_progress" && block.phase === "reasoning")
+      || block.type === "text"
+      || block.type === "text_final"
+      || block.type === "compact_boundary"
+      || (block.type === "agent_status" && (block.status === "compacting" || block.status === "reconnecting"));
+    if (!resumedForegroundModelPhase) return false;
+    demoteActiveToolsToBackground(tracker);
+  }
 
   switch (block.type) {
     case "agent_progress":

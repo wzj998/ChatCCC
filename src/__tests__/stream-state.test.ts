@@ -81,7 +81,58 @@ describe("writeStreamState — atomic rename", () => {
     expect(JSON.parse(raw2).accumulatedContent).toBe("v2");
   });
 
-  it("rename 失败时降级为直接覆盖写,不抛错 + 数据仍写入", async () => {
+  it("rename 偶发 EPERM 时先短暂重试，重试成功则不降级覆盖写", async () => {
+    const { rename: realRename } = await import("node:fs/promises");
+    let renameCalls = 0;
+    _setRenameForTest(async (src, dst) => {
+      renameCalls++;
+      if (renameCalls === 1) {
+        throw Object.assign(new Error("EPERM transient"), { code: "EPERM" });
+      }
+      return realRename(src, dst);
+    });
+
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const state = createEmptyStreamState("sid-retry-ok", "/tmp", "antigravity", 1);
+      state.accumulatedContent = "retry-ok";
+
+      await expect(writeStreamState(state)).resolves.toBeUndefined();
+
+      const got = await readStreamState("sid-retry-ok");
+      expect(got).not.toBeNull();
+      expect(got!.accumulatedContent).toBe("retry-ok");
+      expect(renameCalls).toBe(2);
+      expect(warnSpy).not.toHaveBeenCalled();
+
+      const entries = await readdir(STREAMS_DIR);
+      expect(entries.some((e) => e.endsWith(".tmp"))).toBe(false);
+    } finally {
+      _resetRenameForTest();
+    }
+  });
+
+  it("同一 session 并发 writeStreamState 串行落盘且不残留 .tmp 文件", async () => {
+    const states = Array.from({ length: 6 }, (_, i) => {
+      const s = createEmptyStreamState("sid-concurrent", "/tmp", "claude", 1);
+      s.accumulatedContent = `chunk-${i}`;
+      s.chunkCount = i;
+      return s;
+    });
+
+    await Promise.all(states.map((s) => writeStreamState(s)));
+
+    const got = await readStreamState("sid-concurrent");
+    expect(got).not.toBeNull();
+    expect(got!.accumulatedContent).toBe("chunk-5");
+    expect(got!.chunkCount).toBe(5);
+
+    const entries = await readdir(STREAMS_DIR);
+    expect(entries).toContain("sid-concurrent.json");
+    expect(entries.some((e) => e.endsWith(".tmp"))).toBe(false);
+  });
+
+  it("rename 持续失败时降级为直接覆盖写,不抛错 + 数据仍写入", async () => {
     let renameCalls = 0;
     _setRenameForTest(async () => {
       renameCalls++;
@@ -100,10 +151,25 @@ describe("writeStreamState — atomic rename", () => {
       expect(got).not.toBeNull();
       expect(got!.accumulatedContent).toBe("fallback-content");
 
-      expect(renameCalls).toBe(1);
+      expect(renameCalls).toBeGreaterThanOrEqual(2);
     } finally {
       _resetRenameForTest();
     }
+  });
+
+  it("readStreamState 遇瞬时半截 JSON 会在短暂重试后恢复读取", async () => {
+    const filePath = join(STREAMS_DIR, "sid-half-then-ok.json");
+    await writeFile(filePath, '{"sessionId":"sid-half-then-ok","accum', "utf-8");
+
+    const fullState = createEmptyStreamState("sid-half-then-ok", "/tmp", "antigravity", 1);
+    fullState.accumulatedContent = "recovered-json";
+    setTimeout(() => {
+      void writeFile(filePath, JSON.stringify(fullState), "utf-8");
+    }, 10);
+
+    const got = await readStreamState("sid-half-then-ok");
+    expect(got).not.toBeNull();
+    expect(got!.accumulatedContent).toBe("recovered-json");
   });
 
   it("readStreamState 对损坏的 JSON 返回 null(reader 兜底契约)", async () => {

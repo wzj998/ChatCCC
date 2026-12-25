@@ -2785,6 +2785,7 @@ async function runSessionTurn(
 // ---------------------------------------------------------------------------
 
 const CARD_ROTATE_MS = 9 * 60 * 1000;
+const MAX_INACTIVE_MISSING_STATE_TICKS = 3;
 
 export function startUnifiedDisplayLoop(): void {
   if (unifiedDisplayLoopHandle !== null) return;
@@ -2801,9 +2802,28 @@ export function startUnifiedDisplayLoop(): void {
           const sessionId = display.sessionId;
           const state = await readStreamState(sessionId);
           if (!state) {
+            // stream-state 偶发读到 null（如 Windows 降级覆写瞬间读到半截 JSON）绝不能
+            // 直接删掉活跃会话的卡片条目，否则整张进度卡片会永久冻死。
+            display.missingStateCount = (display.missingStateCount ?? 0) + 1;
+            const sessionStillActive = isSessionRunning(sessionId);
+            if (sessionStillActive) {
+              if (display.missingStateCount === 1 || display.missingStateCount % 10 === 0) {
+                console.warn(
+                  `[${ts()}] [DISPLAY] stream-state temporarily unreadable for active session ${sessionId} (chatId=${chatId}, streak=${display.missingStateCount}), keeping display card`,
+                );
+              }
+              continue;
+            }
+            if (display.missingStateCount < MAX_INACTIVE_MISSING_STATE_TICKS) {
+              continue;
+            }
+            console.warn(
+              `[${ts()}] [DISPLAY] unified loop deleted display for ${chatId} after ${display.missingStateCount} missing stream-state reads (session=${sessionId})`,
+            );
             displayCards.delete(chatId);
             continue;
           }
+          display.missingStateCount = 0;
 
         // 交叉验证：chat 当前绑定的 session 是否仍是 display 记录的 session。
         // 若 chat 已被切换到其他 session（如 /forget），旧 display 必须停推。

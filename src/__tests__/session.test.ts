@@ -2200,6 +2200,105 @@ describe("unified display loop activity status", () => {
     expect(card.header.title.content).toBe("正在执行 Shell · 15秒");
     expect(card.body.elements[0]?.content).toBe("正在检查日志\n。");
   });
+
+  it.each(["claude", "codex", "ccc", "cursor", "dsh", "antigravity"])(
+    "keeps %s progress card alive when stream-state transiently reads as null during active prompt",
+    async (tool) => {
+      const platform = mockPlatform("feishu");
+      setSessionPlatform(platform);
+
+      const sid = `sid-transient-null-${tool}`;
+      const chatId = `chat-transient-null-${tool}`;
+      bindChatToSession(sid, chatId);
+      recordLastActiveChat(sid, chatId);
+      sessionInfoMap.set(chatId, {
+        sessionId: sid,
+        turnCount: 1,
+        lastContextTokens: 0,
+        startTime: Date.now(),
+        tool,
+      });
+      activePrompts.set(sid, { controller: new AbortController(), stopped: false, startTime: Date.now() });
+      displayCards.set(chatId, {
+        cardId: `card-${tool}`,
+        sequence: 1,
+        cardBusy: false,
+        cardCreatedAt: Date.now(),
+        lastSentContent: "",
+        streamErrorNotified: false,
+        sessionId: sid,
+        turnCount: 1,
+        dotCount: 0,
+      });
+
+      // First tick: stream-state transiently returns null (e.g., Windows EPERM fallback mid-overwrite)
+      mockStreamStates.delete(sid);
+      startUnifiedDisplayLoop();
+      await vi.advanceTimersByTimeAsync(3_000);
+
+      expect(displayCards.has(chatId)).toBe(true);
+      expect(platform.cardUpdate).not.toHaveBeenCalled();
+
+      // Next tick: stream-state is readable again -> card resumes updating normally!
+      mockStreamStates.set(sid, {
+        accumulatedContent: "恢复后的新输出",
+        finalReply: "",
+        activity: { kind: "thinking", startedAt: Date.now() },
+        status: "running",
+        turnCount: 1,
+      });
+      await vi.advanceTimersByTimeAsync(3_000);
+
+      expect(displayCards.has(chatId)).toBe(true);
+      expect(platform.cardUpdate).toHaveBeenCalledTimes(1);
+      const payload = JSON.parse(vi.mocked(platform.cardUpdate).mock.calls[0][1]) as {
+        body: { elements: Array<{ content?: string }> };
+      };
+      expect(payload.body.elements[0]?.content).toContain("恢复后的新输出");
+    },
+  );
+
+  it("cleans up an orphaned inactive display card only after consecutive missing stream-state reads", async () => {
+    const platform = mockPlatform("feishu");
+    setSessionPlatform(platform);
+
+    const sid = "sid-orphaned-missing";
+    const chatId = "chat-orphaned-missing";
+    bindChatToSession(sid, chatId);
+    recordLastActiveChat(sid, chatId);
+    sessionInfoMap.set(chatId, {
+      sessionId: sid,
+      turnCount: 1,
+      lastContextTokens: 0,
+      startTime: Date.now(),
+      tool: "antigravity",
+    });
+    displayCards.set(chatId, {
+      cardId: "card-orphaned",
+      sequence: 1,
+      cardBusy: false,
+      cardCreatedAt: Date.now(),
+      lastSentContent: "",
+      streamErrorNotified: false,
+      sessionId: sid,
+      turnCount: 1,
+      dotCount: 0,
+    });
+
+    // Not in activePrompts, stream-state missing
+    mockStreamStates.delete(sid);
+    startUnifiedDisplayLoop();
+
+    // Tick 1 & Tick 2: still tolerated against transient read races right at turn end
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(displayCards.has(chatId)).toBe(true);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(displayCards.has(chatId)).toBe(true);
+
+    // Tick 3: confirmed genuinely missing -> cleaned up
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(displayCards.has(chatId)).toBe(false);
+  });
 });
 
 describe("unified display loop terminal card update", () => {
