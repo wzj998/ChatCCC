@@ -20,6 +20,8 @@ import {
   GIT_TIMEOUT_MS,
   GIT_TIMEOUT_SECONDS,
   ILINK_ENABLED,
+  RESPONSE_STALL_TIMEOUT_MINUTES,
+  RESPONSE_STALL_TIMEOUT_MS,
   applyLoadedConfig,
   config,
   getAllModelsForTool,
@@ -45,6 +47,7 @@ const baseAppConfig: AppConfig = {
   chromeDevtools: { enabled: false, port: 15166, chromePath: "" },
   port: 18080,
   gitTimeoutSeconds: 180,
+  responseStallTimeoutMinutes: 10,
   allowInterrupt: false,
   rawStreamLogs: {
     claude: { enabled: false, maxBytesPerTurn: 52_428_800, retentionDays: 7, keepCompleted: false },
@@ -141,6 +144,20 @@ describe("applyLoadedConfig — 刷新 export let 常量", () => {
     expect(GIT_TIMEOUT_SECONDS).toBe(240);
     // 派生值必须跟着更新，否则 /git 仍然按旧 timeout 运行
     expect(GIT_TIMEOUT_MS).toBe(240 * 1000);
+  });
+
+  it("更新 RESPONSE_STALL_TIMEOUT_MINUTES 与 RESPONSE_STALL_TIMEOUT_MS（默认 10 分钟并支持热更新）", () => {
+    expect(RESPONSE_STALL_TIMEOUT_MINUTES).toBe(10);
+    expect(RESPONSE_STALL_TIMEOUT_MS).toBe(600_000);
+
+    applyLoadedConfig({
+      ...structuredClone(baseAppConfig),
+      responseStallTimeoutMinutes: 15,
+    });
+
+    expect(RESPONSE_STALL_TIMEOUT_MINUTES).toBe(15);
+    expect(RESPONSE_STALL_TIMEOUT_MS).toBe(900_000);
+    expect(config.responseStallTimeoutMinutes).toBe(15);
   });
 
   it("更新平台开关（默认飞书和微信都开启）", () => {

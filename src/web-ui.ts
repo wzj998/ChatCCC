@@ -50,6 +50,7 @@ interface AppConfig {
   chromeDevtools?: { enabled?: boolean; port?: number; chromePath?: string };
   port?: number;
   gitTimeoutSeconds?: number;
+  responseStallTimeoutMinutes?: number;
   claude?: { enabled?: boolean; defaultAgent?: boolean; model?: string; subagentModel?: string; effort?: string; apiKey?: string; baseUrl?: string; maxTurn?: number };
   // `command` 是已废弃的旧字段名，保留只读以兼容升级前的 config.json
   cursor?: {
@@ -468,6 +469,9 @@ export function unflattenConfig(flat: Record<string, unknown>): Record<string, u
       result.port = parseInt(val as string, 10) || 18080;
     } else if (key === "CHATCCC_GIT_TIMEOUT_SECONDS") {
       result.gitTimeoutSeconds = parseInt(val as string, 10) || 180;
+    } else if (key === "CHATCCC_RESPONSE_STALL_TIMEOUT_MINUTES") {
+      const parsedMinutes = parseInt(val as string, 10);
+      result.responseStallTimeoutMinutes = Number.isInteger(parsedMinutes) && parsedMinutes > 0 ? parsedMinutes : 10;
     } else if (key === "CHATCCC_ANTHROPIC_MODEL") {
       result.claude = result.claude || {};
       (result.claude as Record<string, unknown>).model = val;

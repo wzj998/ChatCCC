@@ -1,20 +1,32 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  DEFAULT_RESPONSE_STALL_TIMEOUT_MINUTES,
+  DEFAULT_RESPONSE_STALL_TIMEOUT_MS,
+  formatResponseStallAutoEndedReason,
+  formatResponseStallAutoEndedTitle,
   formatResponseStallRecoveryExhaustedNotice,
   getDefaultResponseStallTimeoutMs,
   hasResponseStalled,
+  normalizeResponseStallTimeoutMinutes,
   observeResponseProgress,
 } from "../response-stall.ts";
 
 describe("response stall detection", () => {
-  it("uses ten minutes only for CCC and leaves other agents at three minutes", () => {
-    expect(getDefaultResponseStallTimeoutMs("ccc")).toBe(600_000);
-    for (const tool of ["claude", "codex", "cursor", "dsh", "unknown"]) {
-      expect(getDefaultResponseStallTimeoutMs(tool)).toBe(180_000);
-      expect(formatResponseStallRecoveryExhaustedNotice(tool)).toContain("3 分钟");
+  it("defaults to ten minutes for all agents and honors configured minutes", () => {
+    expect(DEFAULT_RESPONSE_STALL_TIMEOUT_MINUTES).toBe(10);
+    expect(DEFAULT_RESPONSE_STALL_TIMEOUT_MS).toBe(600_000);
+    for (const tool of ["ccc", "claude", "codex", "cursor", "dsh", "antigravity", "unknown"]) {
+      expect(getDefaultResponseStallTimeoutMs(tool)).toBe(600_000);
+      expect(formatResponseStallRecoveryExhaustedNotice(tool)).toContain("10 分钟");
+      expect(getDefaultResponseStallTimeoutMs(tool, 15)).toBe(900_000);
+      expect(formatResponseStallRecoveryExhaustedNotice(tool, 15)).toContain("15 分钟");
     }
-    expect(formatResponseStallRecoveryExhaustedNotice("ccc")).toContain("10 分钟");
+    expect(normalizeResponseStallTimeoutMinutes(0)).toBe(10);
+    expect(normalizeResponseStallTimeoutMinutes(-3)).toBe(10);
+    expect(normalizeResponseStallTimeoutMinutes("7")).toBe(7);
+    expect(formatResponseStallAutoEndedTitle(600_000)).toBe("已自动结束 · 10分钟无新内容");
+    expect(formatResponseStallAutoEndedReason(900_000)).toContain("15 分钟");
   });
 
   it("starts tracking while responding even when the total character count is zero", () => {

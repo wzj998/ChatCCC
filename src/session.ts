@@ -1,3 +1,4 @@
+import { rmSync } from "node:fs";
 import { readFile, writeFile, mkdir, rename, unlink } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { personContext, type Person } from "./agent-team/person.ts";
@@ -69,11 +70,19 @@ import type { PlatformAdapter } from "./platform-adapter.ts";
 import { createFinalReplyDelivery } from "./final-reply-delivery.ts";
 import { applyPrivacy } from "./privacy.ts";
 import {
+  formatResponseStallAutoEndedReason,
+  formatResponseStallAutoEndedTitle,
   formatResponseStallRecoveryExhaustedNotice,
   getDefaultResponseStallTimeoutMs,
   hasResponseStalled,
   observeResponseProgress,
 } from "./response-stall.ts";
+import {
+  defaultSessionOverridesFile,
+  readSessionOverridesSync,
+  writeSessionOverridesSync,
+  type PersistedSessionOverridesMap,
+} from "./session-overrides-store.ts";
 import {
   classifyTerminalError,
   formatTerminalErrorNotice,
@@ -373,7 +382,14 @@ function formatTerminalHeader(
   title: string;
   template?: string;
 } {
-  if (status === "auto_ended") return { title: "已自动结束 · 3分钟无新内容", template: "orange" };
+  if (status === "auto_ended") {
+    return {
+      title: formatResponseStallAutoEndedTitle(
+        getDefaultResponseStallTimeoutMs(undefined, config.responseStallTimeoutMinutes),
+      ),
+      template: "orange",
+    };
+  }
   if (status === "stopped") return { title: "已停止", template: "red" };
   if (status === "error") {
     return { title: terminalError ? `异常结束 · ${terminalError.title}` : "异常结束", template: "red" };
@@ -386,7 +402,9 @@ function turnFinalStatus(status: "running" | "done" | "stopped" | "error" | "aut
 }
 
 function formatAutoEndedReply(finalReply: string): string {
-  const reason = "⚠️ 已自动结束：生成回复阶段连续 3 分钟没有字符变化。";
+  const reason = formatResponseStallAutoEndedReason(
+    getDefaultResponseStallTimeoutMs(undefined, config.responseStallTimeoutMinutes),
+  );
   return finalReply
     ? `${reason}以下回复可能不完整。\n\n${finalReply}`
     : `${reason}本轮没有可发送的回复内容。`;
@@ -613,6 +631,14 @@ export function resetState(): void {
   sessionModelOverrides.clear();
   sessionEffortOverrides.clear();
   sessionFastModeOverrides.clear();
+  if (process.env.VITEST) {
+    try {
+      rmSync(sessionOverridesFile, { force: true });
+    } catch { /* ignore */ }
+    sessionOverridesLoaded = true;
+  } else {
+    sessionOverridesLoaded = false;
+  }
   clearAgentCapabilityGrants();
   adapterCache.clear();
   stopUnifiedDisplayLoop();
@@ -628,13 +654,53 @@ export function resetState(): void {
 
 const adapterCache = new Map<string, ToolAdapter>();
 
-// Per-session 模型覆盖（/model 命令设置，不持久化）
+// Per-session 模型 / effort / fastMode 覆盖（跨重启持久化至 state/session-overrides.json）
+let sessionOverridesFile = defaultSessionOverridesFile();
+let sessionOverridesLoaded = false;
 const sessionModelOverrides = new Map<string, string>();
 const sessionEffortOverrides = new Map<string, string>();
 const sessionFastModeOverrides = new Map<string, boolean>();
 
+function ensureSessionOverridesLoaded(): void {
+  if (sessionOverridesLoaded) return;
+  sessionOverridesLoaded = true;
+  sessionModelOverrides.clear();
+  sessionEffortOverrides.clear();
+  sessionFastModeOverrides.clear();
+  const persisted = readSessionOverridesSync(sessionOverridesFile);
+  for (const [sessionId, entry] of Object.entries(persisted)) {
+    if (entry.model) sessionModelOverrides.set(sessionId, entry.model);
+    if (entry.effort) sessionEffortOverrides.set(sessionId, entry.effort);
+    if (typeof entry.fastMode === "boolean") sessionFastModeOverrides.set(sessionId, entry.fastMode);
+  }
+}
+
+function persistSessionOverrides(): void {
+  const snapshot: PersistedSessionOverridesMap = {};
+  const sessionIds = new Set<string>([
+    ...sessionModelOverrides.keys(),
+    ...sessionEffortOverrides.keys(),
+    ...sessionFastModeOverrides.keys(),
+  ]);
+  for (const sessionId of sessionIds) {
+    const model = sessionModelOverrides.get(sessionId);
+    const effort = sessionEffortOverrides.get(sessionId);
+    const hasFastMode = sessionFastModeOverrides.has(sessionId);
+    const fastMode = hasFastMode ? sessionFastModeOverrides.get(sessionId) : undefined;
+    if (model || effort || hasFastMode) {
+      snapshot[sessionId] = {
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
+        ...(hasFastMode ? { fastMode } : {}),
+      };
+    }
+  }
+  writeSessionOverridesSync(sessionOverridesFile, snapshot);
+}
+
 /** 返回 session 的生效模型：优先 per-session 覆盖，其次全局配置（Claude） */
 function getModelForSession(sessionId?: string): string {
+  ensureSessionOverridesLoaded();
   if (sessionId) {
     const override = sessionModelOverrides.get(sessionId);
     if (override) return override;
@@ -644,6 +710,7 @@ function getModelForSession(sessionId?: string): string {
 
 /** 返回指定 tool 的生效模型：优先 per-session 覆盖，其次 tool 默认配置 */
 export function getEffectiveModelForTool(tool: string, sessionId?: string): string {
+  ensureSessionOverridesLoaded();
   if (sessionId) {
     const override = sessionModelOverrides.get(sessionId);
     if (override) return override;
@@ -657,6 +724,7 @@ export function getEffectiveModelForTool(tool: string, sessionId?: string): stri
 }
 
 export function getEffectiveEffortForTool(tool: string, sessionId?: string): string {
+  ensureSessionOverridesLoaded();
   if (sessionId) {
     const override = sessionEffortOverrides.get(sessionId);
     if (override) return override;
@@ -668,6 +736,7 @@ export function getEffectiveEffortForTool(tool: string, sessionId?: string): str
 }
 
 export function getEffectiveFastModeForTool(tool: string, sessionId?: string): boolean {
+  ensureSessionOverridesLoaded();
   if (tool !== "codex") return false;
   if (sessionId && sessionFastModeOverrides.has(sessionId)) {
     return sessionFastModeOverrides.get(sessionId) === true;
@@ -767,31 +836,41 @@ function startPromptAvatarRefresh(
   runningPrompt.avatarRefreshTimer = timer;
 }
 
-/** 为指定 session 设置模型覆盖（/model <name>） */
+/** 为指定 session 设置模型覆盖（/model <name> 或委派指定，持久化至磁盘） */
 export function setSessionModelOverride(sessionId: string, model: string): void {
+  ensureSessionOverridesLoaded();
   sessionModelOverrides.set(sessionId, model);
   adapterCache.clear();
+  persistSessionOverrides();
 }
 
 /** 清除指定 session 的模型覆盖（/model clear） */
 export function clearSessionModelOverride(sessionId: string): void {
+  ensureSessionOverridesLoaded();
   sessionModelOverrides.delete(sessionId);
   adapterCache.clear();
+  persistSessionOverrides();
 }
 
 export function setSessionEffortOverride(sessionId: string, effort: string): void {
+  ensureSessionOverridesLoaded();
   sessionEffortOverrides.set(sessionId, effort);
   adapterCache.clear();
+  persistSessionOverrides();
 }
 
 export function clearSessionEffortOverride(sessionId: string): void {
+  ensureSessionOverridesLoaded();
   sessionEffortOverrides.delete(sessionId);
   adapterCache.clear();
+  persistSessionOverrides();
 }
 
 export function setSessionFastModeOverride(sessionId: string, fastMode: boolean): void {
+  ensureSessionOverridesLoaded();
   sessionFastModeOverrides.set(sessionId, fastMode);
   adapterCache.clear();
+  persistSessionOverrides();
 }
 
 function buildAdapterCacheKey(
@@ -1044,6 +1123,7 @@ export async function loadSessionRegistryForBinding(): Promise<SessionRegistryDa
  * 该 Map 是从 registry 派生的纯只读映射,重建是幂等且廉价的。
  */
 export async function rebuildBindingsFromRegistry(): Promise<void> {
+  ensureSessionOverridesLoaded();
   const registry = await loadSessionRegistry();
   rebuildSessionChatsFromRegistry(registry);
 }
@@ -2086,14 +2166,15 @@ async function runSessionTurn(
   let streamTerminalError: TerminalErrorInfo | undefined;
   let runOutcome: SessionRunOutcome = "error";
   const responseStallDetectionEnabled = adapter.responseStallDetectionEnabled !== false;
-  const stallTimeoutMs = responseStallTimeoutMs ?? getDefaultResponseStallTimeoutMs(tool);
+  const stallTimeoutMs = responseStallTimeoutMs
+    ?? getDefaultResponseStallTimeoutMs(tool, config.responseStallTimeoutMinutes);
 
   const runningPrompt = activePrompts.get(sessionId);
   if (runningPrompt) {
     startPromptAvatarRefresh(sessionId, tool, platform, runningPrompt);
 
     // 在消费第一个事件前建立阶段感知的零字符基线；启动阶段不计时，只有后续
-    // 收到明确的 responding 状态后才会启动回复停滞保护（CCC 10 分钟，其他 3 分钟）。
+    // 收到明确的 thinking/responding 状态后才会启动回复停滞保护（默认 10 分钟，支持配置）。
     runningPrompt.responseProgress = observeResponseProgress(
       undefined,
       monitorsOutputProgress(activityTracker.activity.kind),
@@ -2486,7 +2567,7 @@ async function runSessionTurn(
           // 自动链，避免第三轮及之后的无限续跑。
           await pp.sendText(
             activeAutoEnded,
-            formatResponseStallRecoveryExhaustedNotice(tool),
+            formatResponseStallRecoveryExhaustedNotice(tool, config.responseStallTimeoutMinutes),
           ).catch(() => {});
         } else if (hasAutoRecoveryReservation(sessionId)) {
           // 用户可见提示与内部恢复 prompt 分离：提示发送失败不影响恢复，
@@ -3332,4 +3413,30 @@ export function clearAdapterCache(): void {
 
 export function _clearAdapterCacheForTest(): void {
   clearAdapterCache();
+}
+
+export function _setSessionOverridesFileForTest(filePath: string): void {
+  sessionOverridesFile = filePath;
+  sessionModelOverrides.clear();
+  sessionEffortOverrides.clear();
+  sessionFastModeOverrides.clear();
+  sessionOverridesLoaded = false;
+  adapterCache.clear();
+}
+
+export function _resetSessionOverridesFileForTest(): void {
+  sessionOverridesFile = defaultSessionOverridesFile();
+  sessionModelOverrides.clear();
+  sessionEffortOverrides.clear();
+  sessionFastModeOverrides.clear();
+  sessionOverridesLoaded = false;
+  adapterCache.clear();
+}
+
+export function _reloadSessionOverridesFromDiskForTest(): void {
+  sessionModelOverrides.clear();
+  sessionEffortOverrides.clear();
+  sessionFastModeOverrides.clear();
+  sessionOverridesLoaded = false;
+  adapterCache.clear();
 }
