@@ -44,9 +44,19 @@ export async function handleWorktreeRequest(req: IncomingMessage, res: ServerRes
       return value.trim();
     };
     const name = field("name", 1024);
+    const model = field("model", 128);
+    const effort = field("effort", 32);
+    if (action !== "delegate" && (model !== undefined || effort !== undefined)) {
+      return reply(400, "model 和 effort 仅支持 delegate 操作。");
+    }
     const task: Request = {
       action: action === "switch" && body.main === true ? "main" : action,
-      name, base: field("base", 200), tool: field("tool", 32), prompt: field("prompt", 12000),
+      name,
+      base: field("base", 200),
+      tool: field("tool", 32),
+      model,
+      effort,
+      prompt: field("prompt", 12000),
     };
     if (action === "delegate") {
       turn.delegated = true;

@@ -125,6 +125,8 @@ import {
   recordChatPlatform,
   _getPlatformForChatForTest,
   initClaudeSession,
+  getEffectiveModelForTool,
+  getEffectiveEffortForTool,
   runAgentSession,
   stopSession,
   startUnifiedDisplayLoop,
@@ -336,6 +338,46 @@ describe("initClaudeSession startup watchdog", () => {
     expect(aborted).toBe(true);
     expect(outcome).toBeInstanceOf(Error);
     expect((outcome as Error).message).toContain("3 minutes");
+  });
+
+  it("uses overridden model and effort during session creation and persists them for the session", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "chatccc-init-override-"));
+    const toolsFile = join(dir, "session-tools.json");
+    _setSessionToolsFileForTest(toolsFile);
+
+    const defaultCreate = vi.fn(async () => ({ sessionId: "sid-default" }));
+    const overrideCreate = vi.fn(async () => ({ sessionId: "sid-opus" }));
+    const makeAdapter = (createSession: typeof defaultCreate): ToolAdapter => ({
+      displayName: "Antigravity",
+      sessionDescPrefix: "Antigravity Session:",
+      createSession,
+      prompt: async function* () {},
+      getSessionInfo: async () => undefined,
+      closeSession: async () => {},
+    });
+
+    _setAdapterForToolForTest("antigravity", makeAdapter(defaultCreate));
+    _setAdapterForToolForTest("antigravity", makeAdapter(overrideCreate), {
+      model: "claude-opus-5-5",
+      effort: "high",
+    });
+
+    try {
+      const init = await initClaudeSession("antigravity", dir, undefined, {
+        model: "claude-opus-5-5",
+        effort: "HIGH",
+      });
+
+      expect(init.sessionId).toBe("sid-opus");
+      expect(overrideCreate).toHaveBeenCalledWith(dir, expect.any(AbortSignal));
+      expect(defaultCreate).not.toHaveBeenCalled();
+      expect(getEffectiveModelForTool("antigravity", "sid-opus")).toBe("claude-opus-5-5");
+      expect(getEffectiveEffortForTool("antigravity", "sid-opus")).toBe("high");
+    } finally {
+      resetState();
+      _resetSessionToolsFileForTest();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 
