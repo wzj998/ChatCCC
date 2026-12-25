@@ -143,12 +143,16 @@ import {
   _resetResponseStallCheckIntervalForTest,
   _setFinalResponseCloseTimeoutForTest,
   _resetFinalResponseCloseTimeoutForTest,
+  setSessionModelOverride,
+  clearSessionModelOverride,
   setSessionEffortOverride,
   clearSessionEffortOverride,
-  getEffectiveEffortForTool,
   getEffectiveFastModeForTool,
   createSessionAvatarGuard,
   setSessionFastModeOverride,
+  _setSessionOverridesFileForTest,
+  _resetSessionOverridesFileForTest,
+  _reloadSessionOverridesFromDiskForTest,
   RESPONSE_STALL_RECOVERY_PROMPT,
   RESPONSE_STALL_RECOVERY_EXHAUSTED_NOTICE,
 } from "../session.ts";
@@ -376,6 +380,58 @@ describe("initClaudeSession startup watchdog", () => {
     } finally {
       resetState();
       _resetSessionToolsFileForTest();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("per-session override persistence across restarts for all agents", () => {
+  it("persists model, effort, and fastMode across simulated restarts for every agent tool", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "chatccc-override-persist-"));
+    const overridesPath = join(dir, "session-overrides.json");
+    _setSessionOverridesFileForTest(overridesPath);
+
+    try {
+      const cases = [
+        { tool: "antigravity", sid: "sid-anti", model: "claude-opus-5-5", effort: "high" },
+        { tool: "claude", sid: "sid-claude", model: "claude-opus-4-7", effort: "max" },
+        { tool: "codex", sid: "sid-codex", model: "gpt-6.3-astra", effort: "xhigh", fastMode: true },
+        { tool: "cursor", sid: "sid-cursor", model: "claude-sonnet-4-6" },
+        { tool: "ccc", sid: "sid-ccc", model: "deepseek-v4-pro", effort: "high" },
+        { tool: "dsh", sid: "sid-dsh", model: "deepseek-v4-flash" },
+      ] as const;
+
+      for (const item of cases) {
+        setSessionModelOverride(item.sid, item.model);
+        if ("effort" in item) setSessionEffortOverride(item.sid, item.effort);
+        if ("fastMode" in item) setSessionFastModeOverride(item.sid, item.fastMode);
+      }
+
+      // Simulate full ChatCCC restart: clear in-memory maps without deleting the persisted file.
+      _reloadSessionOverridesFromDiskForTest();
+
+      for (const item of cases) {
+        expect(getEffectiveModelForTool(item.tool, item.sid)).toBe(item.model);
+        if ("effort" in item) {
+          expect(getEffectiveEffortForTool(item.tool, item.sid)).toBe(item.effort);
+        }
+        if ("fastMode" in item) {
+          expect(getEffectiveFastModeForTool(item.tool, item.sid)).toBe(item.fastMode);
+        }
+      }
+
+      // Clearing overrides persists removal across restart as well.
+      clearSessionModelOverride("sid-anti");
+      clearSessionEffortOverride("sid-anti");
+      _reloadSessionOverridesFromDiskForTest();
+      expect(getEffectiveModelForTool("antigravity", "sid-anti")).toBe(config.antigravity?.model || "");
+      expect(getEffectiveEffortForTool("antigravity", "sid-anti")).toBe(config.antigravity?.effort || "");
+      // Other sessions stay intact.
+      expect(getEffectiveModelForTool("codex", "sid-codex")).toBe("gpt-6.3-astra");
+      expect(getEffectiveFastModeForTool("codex", "sid-codex")).toBe(true);
+    } finally {
+      _resetSessionOverridesFileForTest();
+      resetState();
       await rm(dir, { recursive: true, force: true });
     }
   });
@@ -1216,7 +1272,7 @@ describe("runAgentSession response stall watchdog", () => {
     });
 
     const progress = activePrompts.get("sid-response-stall")!.responseProgress!;
-    const remainingBeforeBoundary = progress.unchangedSince + 180_000 - Date.now() - 1;
+    const remainingBeforeBoundary = progress.unchangedSince + 600_000 - Date.now() - 1;
     await vi.advanceTimersByTimeAsync(remainingBeforeBoundary);
     expect(activePrompts.has("sid-response-stall")).toBe(true);
 
@@ -1236,11 +1292,13 @@ describe("runAgentSession response stall watchdog", () => {
   it.each([
     ["ccc", 600_000, false],
     ["ccc", 600_000, true],
-    ["claude", 180_000, false],
-    ["codex", 180_000, false],
-    ["cursor", 180_000, false],
-    ["dsh", 180_000, false],
-  ] as const)("uses the isolated default stall deadline for %s (%i ms, recovery=%s)", async (tool, timeoutMs, autoRecovery) => {
+    ["claude", 600_000, false],
+    ["codex", 600_000, false],
+    ["cursor", 600_000, false],
+    ["dsh", 600_000, false],
+    ["antigravity", 600_000, false],
+    ["antigravity", 600_000, true],
+  ] as const)("uses the default ten-minute stall deadline for %s (%i ms, recovery=%s)", async (tool, timeoutMs, autoRecovery) => {
     vi.setSystemTime(0);
     _resetResponseStallTimeoutForTest();
     _setResponseStallCheckIntervalForTest(1_000);
@@ -1272,13 +1330,11 @@ describe("runAgentSession response stall watchdog", () => {
     await vi.waitFor(() => expect(activePrompts.get(sessionId)?.responseProgress).toBeDefined());
     const progress = activePrompts.get(sessionId)!.responseProgress!;
     await vi.advanceTimersByTimeAsync(progress.unchangedSince + 180_001 - Date.now());
-    if (tool === "ccc") {
-      // A new DeepCCC session must not inherit the other adapters' three-minute deadline.
-      expect(closeSession).not.toHaveBeenCalled();
-      expect(mockStreamStates.get(sessionId)?.status).toBe("running");
-    }
+    // Default stall deadline is 10 minutes across all agents; 3 minutes must not trigger early.
+    expect(closeSession).not.toHaveBeenCalled();
+    expect(mockStreamStates.get(sessionId)?.status).toBe("running");
     await vi.advanceTimersByTimeAsync(Math.max(0, progress.unchangedSince + timeoutMs - 1 - Date.now()));
-    if (tool === "ccc") expect(closeSession).not.toHaveBeenCalled();
+    expect(closeSession).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1_001);
     await run;
     expect(closeSession).toHaveBeenCalledTimes(1);
@@ -1288,6 +1344,54 @@ describe("runAgentSession response stall watchdog", () => {
         "⚠️ 自动续跑仍连续 10 分钟没有生成新回复，本次不再自动继续。");
       await vi.advanceTimersByTimeAsync(1_000);
       expect(isSessionRunning(sessionId)).toBe(false);
+    }
+  });
+
+  it("honors configured config.responseStallTimeoutMinutes for response-stall deadline and notice", async () => {
+    const previousMinutes = config.responseStallTimeoutMinutes;
+    config.responseStallTimeoutMinutes = 5;
+    try {
+      vi.setSystemTime(0);
+      _resetResponseStallTimeoutForTest();
+      _setResponseStallCheckIntervalForTest(1_000);
+      _setProcessAliveForTest(() => true);
+      const platform = mockPlatform("feishu");
+      setSessionPlatform(platform);
+      const sessionId = "sid-custom-stall-minutes";
+      const chatId = "chat-custom-stall-minutes";
+      bindChatToSession(sessionId, chatId);
+      recordLastActiveChat(sessionId, chatId);
+      const closeSession = vi.fn();
+      const adapter: ToolAdapter = {
+        displayName: "Antigravity",
+        sessionDescPrefix: "Antigravity Session:",
+        createSession: async () => ({ sessionId }),
+        getSessionInfo: async sid => ({ sessionId: sid, cwd: "F:/repo" }),
+        closeSession: async () => {},
+        prompt: async function* (_sid, _text, _cwd, signal, options) {
+          options?.onSessionCreated?.(closeSession);
+          yield { type: "assistant", blocks: [{ type: "agent_status", status: "responding" }] };
+          await new Promise<void>(resolve => {
+            if (signal?.aborted) resolve();
+            else signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+        },
+      };
+      _setAdapterForToolForTest("antigravity", adapter);
+      const run = runAgentSession(sessionId, "prompt", platform, chatId, 0, "antigravity", undefined, { autoRecovery: true });
+      await vi.waitFor(() => expect(activePrompts.get(sessionId)?.responseProgress).toBeDefined());
+      const progress = activePrompts.get(sessionId)!.responseProgress!;
+      await vi.advanceTimersByTimeAsync(progress.unchangedSince + 300_000 - 1 - Date.now());
+      expect(closeSession).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1_001);
+      await run;
+      expect(closeSession).toHaveBeenCalledTimes(1);
+      expect(platform.sendText).toHaveBeenCalledWith(
+        chatId,
+        "⚠️ 自动续跑仍连续 5 分钟没有生成新回复，本次不再自动继续。",
+      );
+    } finally {
+      config.responseStallTimeoutMinutes = previousMinutes;
     }
   });
 
@@ -1896,7 +2000,7 @@ describe("runAgentSession response stall watchdog", () => {
     expect(receivedPrompts[1]).toContain(recoveryPrompt);
     expect(platform.sendText).toHaveBeenCalledWith(
       "chat-recovery-limit",
-      "⚠️ 自动续跑仍连续 3 分钟没有生成新回复，本次不再自动继续。",
+      "⚠️ 自动续跑仍连续 10 分钟没有生成新回复，本次不再自动继续。",
     );
   });
 
@@ -2224,11 +2328,11 @@ describe("unified display loop terminal card update", () => {
     const card = JSON.parse(payload as string) as {
       header: { title: { content: string }; template?: string };
     };
-    expect(card.header.title.content).toBe("已自动结束 · 3分钟无新内容");
+    expect(card.header.title.content).toBe("已自动结束 · 10分钟无新内容");
     expect(card.header.template).toBe("orange");
     expect(platform.sendText).toHaveBeenCalledWith(
       "chat-auto-ended",
-      "⚠️ 已自动结束：生成回复阶段连续 3 分钟没有字符变化。本轮没有可发送的回复内容。",
+      "⚠️ 已自动结束：生成回复阶段连续 10 分钟没有字符变化。本轮没有可发送的回复内容。",
     );
     expect(displayCards.has("chat-auto-ended")).toBe(false);
   });

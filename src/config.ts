@@ -1,4 +1,8 @@
 import { ANTIGRAVITY_DEFAULT_MODEL, ANTIGRAVITY_DEFAULT_ALTERNATIVE, normalizeAntigravityModels } from "./antigravity-fallback.ts";
+import {
+  DEFAULT_RESPONSE_STALL_TIMEOUT_MINUTES,
+  normalizeResponseStallTimeoutMinutes,
+} from "./response-stall.ts";
 import { existsSync, readFileSync, copyFileSync, writeFileSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { appendFile, cp, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
@@ -243,6 +247,8 @@ export interface AppConfig {
   chromeDevtools: ChromeDevtoolsConfig;
   port: number;
   gitTimeoutSeconds: number;
+  /** 流式回复停滞看门狗超时（分钟），默认 10 分钟，适用所有 Agent */
+  responseStallTimeoutMinutes: number;
   /** 若为 false，AI 生成过程中用户发送消息不会打断，须先点「停止」再发送新消息 */
   allowInterrupt: boolean;
   rawStreamLogs: RawStreamLogsConfig;
@@ -535,6 +541,7 @@ function loadConfig(): AppConfig {
     chromeDevtools: { enabled: false, port: 15166, chromePath: "" },
     port: 18080,
     gitTimeoutSeconds: 180,
+    responseStallTimeoutMinutes: DEFAULT_RESPONSE_STALL_TIMEOUT_MINUTES,
     allowInterrupt: false,
     rawStreamLogs: {
       claude: { enabled: false, maxBytesPerTurn: 50 * 1024 * 1024, retentionDays: 7, keepCompleted: false },
@@ -794,6 +801,10 @@ function loadConfig(): AppConfig {
     },
     port: typeof parsed.port === "number" ? parsed.port : 18080,
     gitTimeoutSeconds: typeof parsed.gitTimeoutSeconds === "number" ? parsed.gitTimeoutSeconds : 180,
+    responseStallTimeoutMinutes: normalizeResponseStallTimeoutMinutes(
+      parsed.responseStallTimeoutMinutes,
+      DEFAULT_RESPONSE_STALL_TIMEOUT_MINUTES,
+    ),
     allowInterrupt: typeof parsed.allowInterrupt === "boolean" ? parsed.allowInterrupt : false,
     rawStreamLogs: {
       claude: normalizeRawStreamAgentLogConfig(rawStreamLogsRaw.claude),
@@ -940,6 +951,8 @@ export function getEffectiveClaudeModel(): string {
 
 export let GIT_TIMEOUT_SECONDS = config.gitTimeoutSeconds;
 export let GIT_TIMEOUT_MS = GIT_TIMEOUT_SECONDS * 1000;
+export let RESPONSE_STALL_TIMEOUT_MINUTES = config.responseStallTimeoutMinutes;
+export let RESPONSE_STALL_TIMEOUT_MS = RESPONSE_STALL_TIMEOUT_MINUTES * 60 * 1000;
 export let ALLOW_INTERRUPT = config.allowInterrupt;
 
 /** 探测 cursor-agent 安装路径（优先配置，其次 LocalAppData，最后默认 agent） */
@@ -1012,6 +1025,12 @@ export function applyLoadedConfig(next: AppConfig): void {
   CLAUDE_BASE_URL = next.claude.baseUrl;
   GIT_TIMEOUT_SECONDS = next.gitTimeoutSeconds;
   GIT_TIMEOUT_MS = GIT_TIMEOUT_SECONDS * 1000;
+  RESPONSE_STALL_TIMEOUT_MINUTES = normalizeResponseStallTimeoutMinutes(
+    next.responseStallTimeoutMinutes,
+    DEFAULT_RESPONSE_STALL_TIMEOUT_MINUTES,
+  );
+  config.responseStallTimeoutMinutes = RESPONSE_STALL_TIMEOUT_MINUTES;
+  RESPONSE_STALL_TIMEOUT_MS = RESPONSE_STALL_TIMEOUT_MINUTES * 60 * 1000;
   ALLOW_INTERRUPT = next.allowInterrupt;
   CURSOR_AGENT_COMMAND = detectCursorAgent();
   CURSOR_AGENT_ARGS = resolveCursorAgentArgs();
@@ -1162,6 +1181,9 @@ export function reportEnvironmentVariableReadout(): void {
 
   console.log(`  [默认] [可选] gitTimeoutSeconds`);
   console.log(`         /git 命令超时: ${GIT_TIMEOUT_SECONDS}s`);
+
+  console.log(`  [默认] [可选] responseStallTimeoutMinutes`);
+  console.log(`         回复停滞保护超时: ${RESPONSE_STALL_TIMEOUT_MINUTES} 分钟`);
 
   console.log("  ------------------------------------------------------------------");
 }

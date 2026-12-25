@@ -17,6 +17,7 @@
   },
   "port": 18080,
   "gitTimeoutSeconds": 180,
+  "responseStallTimeoutMinutes": 10,
   "allowInterrupt": false,
   "antigravity": {
     "enabled": false,
