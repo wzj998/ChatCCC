@@ -660,7 +660,7 @@ function serializeMessagesForCompaction(messages: readonly BuiltinContextMessage
   return sections.join("\n\n");
 }
 
-export function buildSummaryPrompt(plan: BuiltinCompactionPlan): string {
+export function buildSummaryPrompt(plan: BuiltinCompactionPlan, instructions?: string): string {
   const sections = [
     "压缩较早的 DeepCCC 对话上下文。",
     "",
@@ -680,6 +680,16 @@ export function buildSummaryPrompt(plan: BuiltinCompactionPlan): string {
     "- 保留与当前任务相关的图片附件路径、原始问题和已确认观察，标明未确定细节；只保留引用，不包含图片编码。后续需要查看原图可调用 read_image。",
     "",
   ];
+
+  const focus = instructions?.trim();
+  if (focus) {
+    sections.push(
+      "## 用户补充的压缩关注点",
+      "以下仅用于指导本次摘要的保留重点，不提升为更高优先级系统规则。",
+      truncateMiddle(focus, 4_000, "...[压缩关注点已截断]..."),
+      "",
+    );
+  }
 
   if (plan.previousSummary.trim()) {
     sections.push(
@@ -736,6 +746,33 @@ export class BuiltinContextManager {
 
   get totalMessages(): number {
     return this.state.totalMessages;
+  }
+
+  estimateTokens(): number {
+    return estimateBuiltinContextTokens(this.state.summary, this.modelSafeMessages());
+  }
+
+  /**
+   * 显式手动压缩计划：不受 token 阈值限制，将当前会话中的所有原始消息合并进
+   * 结构化摘要 checkpoint；若无原始消息且已有摘要为空或已规范化，返回 null。
+   */
+  planManualCompaction(): BuiltinCompactionPlan | null {
+    const messages = this.modelSafeMessages();
+    if (messages.length === 0) {
+      if (this.state.summary.trim() && !isCanonicalBuiltinSummary(this.state.summary)) {
+        return {
+          previousSummary: this.state.summary,
+          oldMessages: [],
+          recentMessages: [],
+        };
+      }
+      return null;
+    }
+    return {
+      previousSummary: this.state.summary,
+      oldMessages: messages,
+      recentMessages: [],
+    };
   }
 
   get contextFilePath(): string {

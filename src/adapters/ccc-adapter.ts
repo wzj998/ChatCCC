@@ -115,7 +115,11 @@ export function createCccAdapter(options: CccAdapterOptions = {}): ToolAdapter {
       );
 
       const completion = createTurnCompletion("CCC Agent");
-      for await (const event of session.chat(userText, signal, _promptOptions?.drainInput)) {
+      const manualCompact = _promptOptions?.manualCompact;
+      const stream = manualCompact
+        ? session.compact(manualCompact.instructions, signal)
+        : session.chat(userText, signal, _promptOptions?.drainInput);
+      for await (const event of stream) {
         if (event.type === "text") completion.observe({ type: "assistant", blocks: [{ type: "text", text: event.text }] });
         if (event.type === "text_reset") completion.observe({ type: "assistant", blocks: [{ type: "text_reset" }] });
         if (event.type === "status") {
@@ -124,6 +128,16 @@ export function createCccAdapter(options: CccAdapterOptions = {}): ToolAdapter {
             blocks: [{
               type: "agent_status",
               status: event.phase === "compacting" ? "compacting" : "responding",
+            }],
+          };
+        } else if (event.type === "compact" && event.trigger === "manual") {
+          yield {
+            type: "system",
+            blocks: [{
+              type: "compact_boundary",
+              trigger: "manual",
+              pre_tokens: event.preTokens ?? 0,
+              ...(event.postTokens !== undefined ? { post_tokens: event.postTokens } : {}),
             }],
           };
         } else if (event.type === "image_input") {

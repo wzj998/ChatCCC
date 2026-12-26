@@ -683,7 +683,14 @@ class ClaudeAdapter implements ToolAdapter {
         console.error(`[Claude raw stream log] create failed: ${(err as Error).message}`);
       }
 
-      await session.send(buildClaudePromptText(userText, undefined, sessionId));
+      const manualCompact = options?.manualCompact;
+      const wirePrompt = manualCompact
+        ? (manualCompact.instructions.trim() ? `/compact ${manualCompact.instructions.trim()}` : "/compact")
+        : buildClaudePromptText(userText, undefined, sessionId);
+      let sawAssistantReply = false;
+      let observedCompactBoundary: { pre_tokens: number; post_tokens?: number } | null = null;
+
+      await session.send(wirePrompt);
       for await (const raw of session.stream()) {
         if (abortController.signal.aborted) {
           aborted = true;
@@ -704,13 +711,36 @@ class ClaudeAdapter implements ToolAdapter {
         }
 
         const normalized = normalizeSdkMessage(msg);
+        if (normalized) {
+          for (const block of normalized.blocks) {
+            if (normalized.type === "assistant" && (block.type === "text" || block.type === "text_final") && block.text.trim()) {
+              sawAssistantReply = true;
+            }
+            if (block.type === "compact_boundary") {
+              observedCompactBoundary = { pre_tokens: block.pre_tokens, post_tokens: block.post_tokens };
+            }
+          }
+        }
         completion.observe(normalized);
         if (msg.type === "result") {
           // Some SDK modes only put the final reply in result.result.
           if (msg.result?.trim()) {
             const final: UnifiedStreamMessage = { type: "assistant", blocks: [{ type: "text_final", text: msg.result }] };
+            sawAssistantReply = true;
             completion.observe(final);
             yield final;
+          } else if (manualCompact && !sawAssistantReply) {
+            const detail = observedCompactBoundary && observedCompactBoundary.pre_tokens > 0
+              ? (observedCompactBoundary.post_tokens !== undefined
+                ? `（${observedCompactBoundary.pre_tokens} → ${observedCompactBoundary.post_tokens} tokens）`
+                : `（压缩前 ${observedCompactBoundary.pre_tokens} tokens）`)
+              : "";
+            const ack: UnifiedStreamMessage = {
+              type: "assistant",
+              blocks: [{ type: "text", text: `已完成手动上下文压缩${detail}。` }],
+            };
+            completion.observe(ack);
+            yield ack;
           }
           completion.complete();
           completed = true;

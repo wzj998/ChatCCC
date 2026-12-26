@@ -705,4 +705,28 @@ describe("builtin context helpers", () => {
       { role: "assistant", content: "收到" },
     ])).toContain("user");
   });
+
+  it("plans manual compaction for any existing history even below token threshold", () => {
+    const context = new BuiltinContextManager({
+      persist: false,
+      compactAtTokens: 1_000_000,
+    });
+    expect(context.planManualCompaction()).toBeNull();
+
+    context.appendMessage({ role: "user", content: "排查登录问题" });
+    context.appendMessage({ role: "assistant", content: "已定位到 token 过期逻辑" });
+
+    const plan = context.planManualCompaction();
+    expect(plan).not.toBeNull();
+    expect(plan?.oldMessages).toHaveLength(2);
+    expect(plan?.recentMessages).toEqual([]);
+    expect(context.estimateTokens()).toBeGreaterThan(0);
+
+    const promptWithFocus = buildSummaryPrompt(plan!, "保留 OAuth 刷新细节");
+    expect(promptWithFocus).toContain("## 用户补充的压缩关注点");
+    expect(promptWithFocus).toContain("保留 OAuth 刷新细节");
+
+    const promptWithoutFocus = buildSummaryPrompt(plan!, "   ");
+    expect(promptWithoutFocus).not.toContain("## 用户补充的压缩关注点");
+  });
 });

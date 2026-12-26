@@ -2134,4 +2134,93 @@ describe("handleCommand WeChat processing ack", () => {
     expect(card).toContain("deepseek-v4-pro");
     expect(card).toContain("deepseek-v4-flash");
   });
+
+  describe("/compact command", () => {
+    it("asks to create a session when the chat is unbound", async () => {
+      const platform = mockPlatform("feishu");
+      await handleCommand(platform, "/compact", "unbound-compact", "user", Date.now(), "group");
+      expect(platform.sendText).toHaveBeenCalledWith(
+        "unbound-compact",
+        expect.stringContaining("当前没有绑定会话"),
+      );
+    });
+
+    it("refuses /compact while the bound session is busy instead of injecting or queuing", async () => {
+      const platform = mockPlatform("feishu");
+      const sid = "busy-compact-sid";
+      platform.extractSessionInfo = vi.fn(() => ({ tool: "antigravity", sessionId: sid }));
+      activePrompts.set(sid, { controller: new AbortController(), stopped: false, startTime: Date.now() });
+
+      await handleCommand(platform, "/compact", "busy-compact-chat", "user", Date.now(), "group");
+      expect(shiftInjection(sid)).toBeUndefined();
+      expect(dequeueMessage(sid)).toBeUndefined();
+      expect(platform.sendText).toHaveBeenCalledWith(
+        "busy-compact-chat",
+        expect.stringContaining("正在执行"),
+      );
+    });
+
+    it.each([
+      ["antigravity", "/compact 保留排查结论", "保留排查结论"],
+      ["claude", "/compact 保留 API 变更", "保留 API 变更"],
+      ["ccc", "/compact 保留上下文", "保留上下文"],
+      ["codex", "/compact", ""],
+    ])("dispatches manual /compact for %s without IM skill wrapper", async (tool, input, expectedInstructions) => {
+      const platform = mockPlatform("feishu");
+      const sid = "compact-" + tool;
+      platform.extractSessionInfo = vi.fn(() => ({ tool, sessionId: sid }));
+      const prompt = vi.fn(async function* (
+        _sessionId: string,
+        _userText: string,
+        _cwd: string,
+        _signal?: AbortSignal,
+        _options?: Record<string, unknown>,
+      ) {
+        yield { type: "system" as const, blocks: [{ type: "compact_boundary" as const, trigger: "manual" as const, pre_tokens: 1000, post_tokens: 300 }] };
+        yield { type: "assistant" as const, blocks: [{ type: "text" as const, text: "已完成手动上下文压缩。" }], isFinalResponse: true };
+      });
+      _setAdapterForToolForTest(tool, { ...mockAdapter(sid), prompt });
+
+      await handleCommand(platform, input, "compact-chat-" + tool, "user", Date.now(), "group");
+      expect(prompt).toHaveBeenCalledTimes(1);
+      const [, wireText, , , promptOpts] = prompt.mock.calls[0]!;
+      expect(wireText).not.toContain("[ChatCCC IM skill:");
+      expect(wireText).not.toContain("[User message]");
+      expect(wireText).toBe(expectedInstructions ? `/compact ${expectedInstructions}` : "/compact");
+      expect(promptOpts).toEqual(expect.objectContaining({
+        manualCompact: { instructions: expectedInstructions },
+        drainInput: undefined,
+      }));
+    });
+
+    it("rejects /compact with custom instructions on Codex before calling adapter", async () => {
+      const platform = mockPlatform("feishu");
+      const sid = "compact-codex-args";
+      platform.extractSessionInfo = vi.fn(() => ({ tool: "codex", sessionId: sid }));
+      const prompt = vi.fn();
+      _setAdapterForToolForTest("codex", { ...mockAdapter(sid), prompt });
+
+      await handleCommand(platform, "/compact 只保留测试", "compact-codex-chat", "user", Date.now(), "group");
+      expect(prompt).not.toHaveBeenCalled();
+      expect(platform.sendText).toHaveBeenCalledWith(
+        "compact-codex-chat",
+        expect.stringContaining("不支持附带自定义压缩说明"),
+      );
+    });
+
+    it.each(["cursor", "dsh"])("returns explicit unsupported notice for %s", async (tool) => {
+      const platform = mockPlatform("feishu");
+      const sid = "compact-unsupported-" + tool;
+      platform.extractSessionInfo = vi.fn(() => ({ tool, sessionId: sid }));
+      const prompt = vi.fn();
+      _setAdapterForToolForTest(tool, { ...mockAdapter(sid), prompt });
+
+      await handleCommand(platform, "/compact", "compact-unsupported-chat", "user", Date.now(), "group");
+      expect(prompt).not.toHaveBeenCalled();
+      expect(platform.sendText).toHaveBeenCalledWith(
+        "compact-unsupported-chat",
+        expect.stringContaining("暂不支持手动 /compact"),
+      );
+    });
+  });
 });
