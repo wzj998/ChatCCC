@@ -1616,3 +1616,90 @@ describe("compaction timeout defaults", () => {
     expect(mod.DEFAULT_COMPACTION_TIMEOUT_MS).toBe(5 * 60 * 1000);
   });
 });
+
+describe("ChatSession manual compact", () => {
+  type CompactEventLike = {
+    type: string;
+    phase?: string;
+    text?: string;
+    compactedMessages?: number;
+    trigger?: string;
+    preTokens?: number;
+    postTokens?: number;
+  };
+
+  it("reports empty history without contacting the model", async () => {
+    const { ChatSession } = await import("../index.js");
+    const dir = await mkdtemp(join(tmpdir(), "deepccc-manual-compact-empty-"));
+    const session = new ChatSession({ apiKey: "sk-test" }, {
+      persist: true,
+      contextDir: dir,
+      sessionId: "empty-compact",
+      compactAtTokens: 1_000_000,
+    });
+
+    const events = (await collect(session.compact())) as CompactEventLike[];
+    expect(generateTextMock).not.toHaveBeenCalled();
+    expect(events.some((event) => event.type === "compact")).toBe(false);
+    expect(events.some((event) => event.type === "text" && event.text?.includes("暂无可压缩"))).toBe(true);
+    expect(events.at(-1)?.type).toBe("done");
+  });
+
+  it("compacts persisted history on demand with focus instructions and reports token counts", async () => {
+    const { ChatSession } = await import("../index.js");
+    const dir = await mkdtemp(join(tmpdir(), "deepccc-manual-compact-run-"));
+    const session = new ChatSession({ apiKey: "sk-test" }, {
+      persist: true,
+      contextDir: dir,
+      sessionId: "manual-compact",
+      compactAtTokens: 1_000_000,
+    });
+
+    streamTextMock.mockReturnValueOnce({ textStream: textStream("已确认问题在 OAuth 刷新。") });
+    await collect(session.chat("帮我查 OAuth 刷新失败原因"));
+
+    const canonicalSummary = [
+      "## 当前事实与状态",
+      "- OAuth 刷新失败原因已确认。",
+      "",
+      "## 仍待处理",
+      "- 补充单元测试。",
+      "",
+      "## 已取代的历史",
+      "无",
+      "",
+      "## 已核实的项目事实",
+      "- auth/refresh.ts 负责令牌刷新。",
+      "",
+      "## 证据、推断与局限",
+      "- 直接观察。",
+      "",
+      "## 重要操作记录",
+      "- 无",
+    ].join("\n");
+    generateTextMock.mockResolvedValueOnce({ text: canonicalSummary });
+
+    const events = (await collect(session.compact("重点保留 OAuth 刷新细节"))) as CompactEventLike[];
+    expect(generateTextMock).toHaveBeenCalledTimes(1);
+    const summaryPrompt = generateTextMock.mock.calls[0]?.[0].messages?.[0]?.content as string;
+    expect(summaryPrompt).toContain("重点保留 OAuth 刷新细节");
+    expect(events[0]).toEqual({ type: "status", phase: "compacting" });
+    const compactEvent = events.find((event) => event.type === "compact");
+    expect(compactEvent).toEqual(expect.objectContaining({
+      type: "compact",
+      compactedMessages: 2,
+      trigger: "manual",
+    }));
+    expect(compactEvent?.preTokens).toBeGreaterThan(0);
+    expect(compactEvent?.postTokens).toBeGreaterThan(0);
+    expect(events.at(-1)?.type).toBe("done");
+
+    const reloaded = new ChatSession({ apiKey: "sk-test" }, {
+      persist: true,
+      contextDir: dir,
+      sessionId: "manual-compact",
+    });
+    expect(reloaded.history.some((entry) => entry.role === "system" && entry.content.includes("OAuth 刷新失败原因已确认"))).toBe(true);
+    expect(reloaded.history.filter((entry) => entry.role !== "system")).toHaveLength(0);
+  });
+});

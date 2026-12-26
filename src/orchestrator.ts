@@ -12,6 +12,7 @@ import { join, resolve, dirname } from "node:path";
 import { homedir } from "node:os";
 import { config as deepCccConfig } from "../deepccc-agent/src/config.ts";
 import { withGitCoAuthor } from "../deepccc-agent/src/file-tools.ts";
+import { parseCompactCommand } from "./adapters/adapter-interface.ts";
 import { createCodexAdapter, parseCodexGoalCommand } from "./adapters/codex-adapter.ts";
 import { antigravityGoals, ANTIGRAVITY_CANCEL_GOAL, describeAntigravityGoal } from "./antigravity-goal.ts";
 import { parseThen } from "./then-queue.ts";
@@ -1275,6 +1276,7 @@ async function handleCommandInternal(
   const normalizedCommandText = textLower.trim().replace(/\s+/g, " ");
   const isCommandText = !sharedPrefix.matched && textLower.startsWith("/");
   const codexGoalCommand = isCommandText ? parseCodexGoalCommand(text) : null;
+  const compactCommand = isCommandText ? parseCompactCommand(text) : null;
   const thenCommand = isCommandText ? parseThen(text) : null;
   recordChatPlatform(chatId, platform);
   if (platform.kind === "feishu" && chatType === "p2p" && isValidFeishuOpenId(openId)) {
@@ -2153,6 +2155,62 @@ async function handleCommandInternal(
   }
 
   if (sessionId && descriptionTool && toolLabel) {
+    if (compactCommand) {
+      logTrace(tid, "BRANCH", { cmd: "/compact", sessionId, tool: descriptionTool });
+      if (descriptionTool === "cursor") {
+        await platform.sendText(
+          chatId,
+          "Cursor Agent CLI 无头模式暂不支持手动 /compact；上下文接近上限时底层仍会自动压缩。",
+        ).catch(() => {});
+        logTrace(tid, "DONE", { outcome: "compact_unsupported", tool: descriptionTool });
+        return;
+      }
+      if (descriptionTool === "dsh") {
+        await platform.sendText(
+          chatId,
+          "DSH（DeepSeek Harness）当前 SDK 协议暂不支持手动 /compact；上下文达到阈值时底层仍会自动压缩。",
+        ).catch(() => {});
+        logTrace(tid, "DONE", { outcome: "compact_unsupported", tool: descriptionTool });
+        return;
+      }
+      if (descriptionTool === "codex" && compactCommand.instructions.trim()) {
+        await platform.sendText(
+          chatId,
+          "Codex 原生手动压缩暂不支持附带自定义压缩说明，请直接发送 /compact。",
+        ).catch(() => {});
+        logTrace(tid, "DONE", { outcome: "compact_invalid_args", tool: descriptionTool });
+        return;
+      }
+      if (
+        isSessionRunning(sessionId)
+        || (isManagedGoalTool(descriptionTool) && managedGoals.isRunning(sessionId, descriptionTool))
+      ) {
+        await platform.sendText(
+          chatId,
+          "当前会话正在执行，请等待本轮结束或先发送 /stop 后再执行 /compact。",
+        ).catch(() => {});
+        logTrace(tid, "DONE", { outcome: "compact_busy", sessionId, tool: descriptionTool });
+        return;
+      }
+      try {
+        const compactOutcome = await runAgentSession(
+          sessionId,
+          text,
+          platform,
+          chatId,
+          msgTimestamp,
+          descriptionTool,
+          tid,
+          { initiatorOpenId: openId, manualCompact: compactCommand },
+        );
+        logTrace(tid, "DONE", { outcome: "compact_done", sessionId, tool: descriptionTool, sessionOutcome: compactOutcome });
+      } catch (err) {
+        logTrace(tid, "DONE", { outcome: "compact_fail", sessionId, tool: descriptionTool, error: (err as Error).message });
+        await platform.sendText(chatId, `手动压缩失败：${(err as Error).message}`).catch(() => {});
+      }
+      return;
+    }
+
     if (codexGoalCommand) {
       if (descriptionTool === "antigravity") {
         const send = (message: string) => platform.sendText(chatId, message).catch(() => {});
@@ -3170,6 +3228,15 @@ async function handleCommandInternal(
         "red",
       );
     }
+    return;
+  }
+
+  if (compactCommand) {
+    await platform.sendText(
+      chatId,
+      "当前没有绑定会话。请先使用 /new 创建会话并完成至少一轮对话后再使用 /compact。",
+    ).catch(() => {});
+    logTrace(tid, "DONE", { outcome: "compact_no_session" });
     return;
   }
 

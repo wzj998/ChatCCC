@@ -192,27 +192,33 @@ export function createAntigravityAdapter({
     async *prompt(sessionId, userText, cwd, signal, options) {
       await ensureCliSessionReleased(sessionId);
       if (running.has(sessionId)) throw new Error("Antigravity 会话仍在执行。");
-      const mode = parseUserCommand(userText).mode ?? (/^\/(plan|ask)(?:\s|$)/.exec(userText.trimStart())?.[1] as "plan" | "ask" | undefined) ?? null;
+      const manualCompact = options?.manualCompact;
+      const mode = manualCompact ? null : (parseUserCommand(userText).mode ?? (/^\/(plan|ask)(?:\s|$)/.exec(userText.trimStart())?.[1] as "plan" | "ask" | undefined) ?? null);
       const updates = new AsyncQueue<UnifiedBlock>();
       let prompting = false;
-      let commandsKnown = false, goalAdvertised = false;
+      let commandsKnown = false, goalAdvertised = false, compactAdvertised = false;
       let wakeCapability: (() => void) | undefined;
       let goal: AntigravityGoalRecord | null = null;
       let goalFilter: ReturnType<typeof createAntigravityGoalTextFilter> | undefined;
       let settled = false, steeringFailed = false;
       let responseStarted = false, inputBorrowed = false, fallbackSwitching = false;
+      let sawAssistantText = false;
       let steering: ReturnType<typeof startAntigravitySteering> | undefined;
       const connection = connect(cwd, signal, (id, update) => {
         if (id !== sessionId) return;
         if (update.sessionUpdate === "available_commands_update") {
           commandsKnown = true;
           goalAdvertised = update.availableCommands.some(command => command.name === "goal" || command.name === "/goal");
+          compactAdvertised = update.availableCommands.some(command => command.name === "compact" || command.name === "/compact");
           wakeCapability?.();
         }
         if (!prompting) return;
         if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update" || update.sessionUpdate === "plan") responseStarted = true;
         if (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") {
           if (update.content.type !== "text" || update.content.text.length > 0) responseStarted = true;
+        }
+        if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text" && update.content.text.trim()) {
+          sawAssistantText = true;
         }
         if (goalFilter && update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") {
           const text = goalFilter.feed(update.content.text);
@@ -235,7 +241,22 @@ export function createAntigravityAdapter({
         if (availableMode && resumed.modes?.currentModeId !== modeId) {
           await connection.peer.request(agent.session.setMode, { sessionId, modeId });
         }
-        if (options?.nativeGoal?.action === "start") {
+        if (manualCompact) {
+          if (!commandsKnown) {
+            await new Promise<void>((resolve, reject) => {
+              const finish = (error?: Error) => {
+                clearTimeout(timer); signal?.removeEventListener("abort", abort);
+                wakeCapability = undefined; error ? reject(error) : resolve();
+              };
+              const timer = setTimeout(() => finish(new Error("Antigravity 未及时公布原生 compact 命令；未作为普通消息执行。")), 5000);
+              const abort = () => finish(new Error("Antigravity 手动压缩已中断。"));
+              wakeCapability = () => finish(); signal?.addEventListener("abort", abort, { once: true });
+              if (signal?.aborted) abort();
+            });
+          }
+          if (!compactAdvertised) throw new Error("此 Antigravity ACP 会话未提供原生 compact 命令；请更新 CLI，未降级为普通消息。");
+          yield { type: "system", blocks: [{ type: "agent_status", status: "compacting" }] };
+        } else if (options?.nativeGoal?.action === "start") {
           if (!commandsKnown) {
             await new Promise<void>((resolve, reject) => {
               const finish = (error?: Error) => {
@@ -261,7 +282,10 @@ export function createAntigravityAdapter({
           goalFilter = createAntigravityGoalTextFilter();
           options?.onNativeGoalMode?.();
         }
-        const nativeText = options?.nativeGoal?.action === "start" ? "/goal " + options.nativeGoal.objective + "\n\n" + userText
+        const compactInstructions = manualCompact?.instructions.trim() ?? "";
+        const nativeText = manualCompact
+          ? (compactInstructions ? `/compact ${compactInstructions}` : "/compact")
+          : options?.nativeGoal?.action === "start" ? "/goal " + options.nativeGoal.objective + "\n\n" + userText
           : options?.nativeGoal?.action === "cancel" ? ANTIGRAVITY_CANCEL_GOAL + "\n\n" + userText : userText;
         prompting = true;
 
@@ -297,7 +321,7 @@ export function createAntigravityAdapter({
           if (steering) steering.finish();
           else updates.end();
         });
-        if (options?.drainInput && !mode && !originalFinished) {
+        if (options?.drainInput && !mode && !manualCompact && !originalFinished) {
           steering = startAntigravitySteering({
             ...(goalFilter ? { finishTimeoutMs: 60_000 } : {}),
             drain: () => {
@@ -330,6 +354,13 @@ export function createAntigravityAdapter({
         if ("error" in outcome) throw outcome.error;
         if (outcome.result.stopReason !== "end_turn") {
           throw new Error(`Antigravity 提前结束会话（${outcome.result.stopReason}）。`);
+        }
+        if (manualCompact) {
+          yield { type: "system", blocks: [{ type: "compact_boundary", trigger: "manual", pre_tokens: 0 }] };
+          if (!sawAssistantText) {
+            yield { type: "assistant", blocks: [{ type: "text", text: "已完成手动上下文压缩。" }] };
+          }
+          yield { type: "assistant", blocks: [], isFinalResponse: true };
         }
         const remaining = goalFilter?.flush();
         if (remaining) yield { type: "assistant", blocks: [{ type: "text", text: remaining }] };

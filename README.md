@@ -482,6 +482,7 @@ ChatCCC 通过 Codex 的 **app-server 模式**（一个常驻进程 + WebSocket 
 | `/person`、`/person set 岗位 [职责]` | 在员工群查看档案；仅创建者可在空闲时替换岗位和职责。每轮带入岗位背景，重启和 `/forget` 保留岗位；换岗不清历史。员工群不参与 `/session` 换绑，岗位不授予额外权限，不自动派单 |
 | `/new dsh` | 创建 DeepSeek Harness 会话；飞书中会创建新群 |
 | `/forget` | 在当前聊天原地重置会话（忘掉上下文）；群聊保留工作目录，飞书私聊固定使用系统用户目录 |
+| `/compact [说明]` | 手动压缩当前空闲会话的上下文：Antigravity（ACP 原生 `/compact`）、Claude Code（SDK 原生 `/compact`）、DeepCCC（内置摘要 checkpoint）支持可选说明；Codex（app-server `thread/compact/start`）仅支持不带说明的 `/compact`；Cursor 无头 CLI 与 DSH SDK 暂不支持手动压缩（仅自动压缩） |
 | `/model` | 查看或切换当前会话的模型 |
 | `/fast` | 查看当前 Codex 会话的 Fast 模式；使用 `/fast on` 或 `/fast off` 切换 |
 | `/stop` | 停止当前回复 |

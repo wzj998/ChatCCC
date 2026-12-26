@@ -43,7 +43,7 @@ import { simplifyToolUse, simplifyToolResult } from "./simplify.ts";
 import { logTrace } from "./trace.ts";
 import type { UnifiedBlock } from "./adapters/adapter-interface.ts";
 import type { ToolAdapter } from "./adapters/adapter-interface.ts";
-import type { CodexGoalStart, ToolProcessInfo } from "./adapters/adapter-interface.ts";
+import type { CodexGoalStart, ManualCompactRequest, ToolProcessInfo } from "./adapters/adapter-interface.ts";
 import {
   appendExecutionTranscriptBlock,
   type ExecutionTranscriptEntry,
@@ -1428,8 +1428,12 @@ export function accumulateBlockContent(
       break;
     case "compact_boundary": {
       const triggerLabel = block.trigger === "manual" ? "手动" : "自动"; // 手动 / 自动
-      state.accumulatedContent +=
-        `\n\n🔄 上下文压缩(${triggerLabel}): **${block.pre_tokens}** → **${block.post_tokens}** tokens\n`; // 🔄 / →
+      const tokenSummary = block.pre_tokens > 0 && block.post_tokens !== undefined
+        ? `: **${block.pre_tokens}** → **${block.post_tokens}** tokens`
+        : block.pre_tokens > 0
+          ? `: 压缩前 **${block.pre_tokens}** tokens`
+          : "完成";
+      state.accumulatedContent += `\n\n🔄 上下文压缩(${triggerLabel})${tokenSummary}\n`;
       break;
     }
     case "agent_status":
@@ -1723,6 +1727,8 @@ interface RunAgentSessionOptions {
   observeGoal?: (status:string)=>void;
   /** Managed Goal owns continuation and stops on an uncertain turn outcome. */
   managedGoal?: boolean;
+  /** Explicit manual `/compact` request routed directly to the underlying adapter. */
+  manualCompact?: ManualCompactRequest;
   codexGoal?: CodexGoalStart;
   nativeGoal?: import("./antigravity-goal.ts").AntigravityGoalAction;
   /**
@@ -1822,7 +1828,7 @@ export async function runAgentSession(
     const worktreeTurn: WorktreeTurn = {
       source: { id: sessionId, tool, platform, chatId, openId: options.initiatorOpenId ?? "" },
       readOnly: /^\s*\/(?:ask|plan)/i.test(userText) || !!options.managedGoal || !!options.nativeGoal || !!options.codexGoal,
-      allowSwitch: !options.afterSwitch && !options.autoRecovery && !options.thenTask,
+      allowSwitch: !options.afterSwitch && !options.autoRecovery && !options.thenTask && !options.manualCompact,
     };
     result = await runSessionTurn(sessionId, userText, platform, chatId, msgTimestamp, tool, traceId, {
       worktreeTurn,
@@ -1986,14 +1992,17 @@ async function runSessionTurn(
     await exportSkillSubDocs({ variables: skillVariables, enabledSkillNames }, imSkillsCacheDir);
     const binding = platform.kind === "feishu" ? (await loadSessionRegistry(true))[_chatId] : undefined;
     const person = binding?.sessionId === sessionId && binding.tool === tool ? binding.person : undefined;
-    var userTextWithCapabilities = [
-      ...(tree ? ["[ChatCCC 工作树] 当前目录：" + cwd + "。以此为准，重新检查相对路径和项目规则，不沿用旧绝对路径。", ""] : []),
-      ...(person ? [personContext(person), ""] : []),
-      ...(imSkillsPrompt ? [imSkillsPrompt, ""] : []),
-      "[User message]",
-      userText,
-      "[/User message]",
-    ].join("\n");
+    const compactInstructions = options.manualCompact?.instructions.trim() ?? "";
+    var userTextWithCapabilities = options.manualCompact
+      ? (compactInstructions ? `/compact ${compactInstructions}` : "/compact")
+      : [
+          ...(tree ? ["[ChatCCC 工作树] 当前目录：" + cwd + "。以此为准，重新检查相对路径和项目规则，不沿用旧绝对路径。", ""] : []),
+          ...(person ? [personContext(person), ""] : []),
+          ...(imSkillsPrompt ? [imSkillsPrompt, ""] : []),
+          "[User message]",
+          userText,
+          "[/User message]",
+        ].join("\n");
   } catch (preambleErr) {
     resourceMonitor.off("stuck", onResourceStuck);
     // 准备工作失败，清理活跃标记，避免"僵尸"活跃状态阻塞后续消息
@@ -2273,6 +2282,7 @@ async function runSessionTurn(
     if (currentTurn) currentTurn.worktree = options.worktreeTurn;
     for await (const unifiedMsg of adapter.prompt(sessionId, userTextWithCapabilities, cwd, controller.signal, {
       strictWorktree: Boolean(tree),
+      ...(options.manualCompact ? { manualCompact: options.manualCompact } : {}),
       ...(tool === "codex" && options.codexGoal ? { codexGoal: options.codexGoal } : {}),
       ...(tool === "antigravity" && options.nativeGoal ? { nativeGoal: options.nativeGoal } : {}),
       ...(tool === "antigravity" ? { onNativeGoalMode: () => { nativeGoalTurn = true; options.observeGoal?.("unknown"); } } : {}),
@@ -2291,7 +2301,8 @@ async function runSessionTurn(
       },
       // ccc、codex、Antigravity 支持协作式注入：同步从注入队列取队首文本，
       // 供适配器在每个 model step 边界吸收。Antigravity 在运行期使用同连接 ACP steering；其他 adapter 忽略该字段。
-      drainInput: tool === "ccc" || tool === "codex" || tool === "antigravity" ? () => {
+      // 手动 /compact 期间禁止注入，避免干扰压缩事务。
+      drainInput: !options.manualCompact && (tool === "ccc" || tool === "codex" || tool === "antigravity") ? () => {
         const injected = shiftInjection(sessionId);
         if (!injected) return undefined;
         injectionState.lastShifted = injected;
@@ -2300,7 +2311,7 @@ async function runSessionTurn(
         return `[User message]\n${injected.text}\n[/User message]`;
       } : undefined,
       // 注入未被当前 turn 吸收（如 turn 恰好已结束）时，退回队列头部，避免丢消息。
-      onInjectionRejected: tool === "ccc" || tool === "codex" || tool === "antigravity" ? () => {
+      onInjectionRejected: !options.manualCompact && (tool === "ccc" || tool === "codex" || tool === "antigravity") ? () => {
         if (injectionState.lastShifted) {
           unshiftInjection(sessionId, injectionState.lastShifted);
           injectionState.lastShifted = null;

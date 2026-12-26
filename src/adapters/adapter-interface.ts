@@ -159,8 +159,15 @@ export interface ToolProcessInfo {
 
 export type CodexGoalStart = { action: "set"; objective: string } | { action: "resume" };
 
+export interface ManualCompactRequest {
+  /** Optional user focus instructions following `/compact` (empty string for bare `/compact`). */
+  instructions: string;
+}
+
 export interface ToolPromptOptions {
   strictWorktree?: boolean;
+  /** Explicit manual `/compact` request; adapters must bypass IM wrappers and disable steering. */
+  manualCompact?: ManualCompactRequest;
   codexGoal?: CodexGoalStart;
   /** Provider-reported goal state; never infer success from assistant prose. */
   onGoalStatus?: (status: string) => void;
@@ -244,6 +251,12 @@ export interface ToolAdapter {
 // ---------------------------------------------------------------------------
 // parseUserCommand — 从包装后的 userText 中提取原始用户消息并判断模式
 // ---------------------------------------------------------------------------
+
+export function parseCompactCommand(text: string): ManualCompactRequest | null {
+  const match = /^\/compact(?:\s+([\s\S]*))?$/i.exec(text.trim());
+  if (!match) return null;
+  return { instructions: (match[1] ?? "").trim() };
+}
 
 export interface UserCommand {
   /** 原始用户消息（去除包装） */

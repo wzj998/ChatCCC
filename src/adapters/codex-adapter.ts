@@ -193,6 +193,21 @@ export function normalizeCodexNotification(
     };
   }
 
+  // 上下文压缩 item（自动或手动 thread/compact/start）
+  if (method === "item/started" && itemOf(params)?.type === "contextCompaction") {
+    return {
+      type: "system",
+      blocks: [{ type: "agent_status", status: "compacting" }],
+    };
+  }
+
+  if (method === "item/completed" && itemOf(params)?.type === "contextCompaction") {
+    return {
+      type: "system",
+      blocks: [{ type: "compact_boundary", trigger: "auto", pre_tokens: 0 }],
+    };
+  }
+
   // thread/started、turn/started、item/agentMessage/delta 等 → 不映射为用户可见消息
   return null;
 }
@@ -324,8 +339,17 @@ class CodexAdapter implements ToolAdapter {
     const isFirstPrompt = !threadId;
 
     const cmd = parseUserCommand(userText);
-    const goalCommand = options?.codexGoal;
-    const readOnly = !goalCommand && cmd.mode !== null;
+    const manualCompact = options?.manualCompact;
+    if (manualCompact) {
+      if (manualCompact.instructions.trim()) {
+        throw new Error("Codex 原生手动压缩暂不支持附带自定义压缩说明，请直接发送 /compact。");
+      }
+      if (!threadId) {
+        throw new Error("当前 Codex 会话还没有对话历史，暂无可压缩的上下文。");
+      }
+    }
+    const goalCommand = manualCompact ? undefined : options?.codexGoal;
+    const readOnly = !manualCompact && !goalCommand && cmd.mode !== null;
     if (goalCommand?.action === "set" && (!goalCommand.objective || Array.from(goalCommand.objective).length > 4_000)) {
       throw new Error("Codex 目标须包含 1–4000 个字符。");
     }
@@ -427,7 +451,7 @@ class CodexAdapter implements ToolAdapter {
             await client.request("thread/resume", { threadId, excludeTurns: true, ...threadParams }, 60000);
           }
         } catch (err) {
-          if (goalCommand || options?.strictWorktree) throw err;
+          if (manualCompact || goalCommand || options?.strictWorktree) throw err;
           // 存量 threadId 在磁盘上不可恢复（被清理/损坏）→ 回退到新建线程
           console.warn(
             `[Codex] thread/resume 失败，回退到新线程: ${(err as Error).message}`,
@@ -443,7 +467,10 @@ class CodexAdapter implements ToolAdapter {
       if (!threadIdResolved) throw new Error("Codex 未返回线程 ID。");
       if (signal?.aborted) return;
       // Setting an active goal lets app-server start the idle turn itself.
-      if (goalCommand) {
+      if (manualCompact) {
+        yield { type: "system", blocks: [{ type: "agent_status", status: "compacting" }] };
+        await client.request("thread/compact/start", { threadId: threadIdResolved }, 120_000);
+      } else if (goalCommand) {
         const result = await client.request("thread/goal/set", {
           threadId: threadIdResolved,
           ...(goalCommand.action === "set" ? { objective: goalCommand.objective } : {}),
@@ -471,18 +498,21 @@ class CodexAdapter implements ToolAdapter {
         currentTurnId = turnResp.turn?.id as string;
       }
 
+      let sawManualCompactReply = false;
+      let sawManualCompactBoundary = false;
+
       // 5. 消费事件流，item 边界执行协作式注入
       for await (const { method, params } of queue) {
         if (signal?.aborted) break;
         if (typeof params.threadId === "string" && params.threadId !== threadIdResolved) continue;
-        if (!readOnly && method === "thread/goal/updated") {
+        if (!readOnly && !manualCompact && method === "thread/goal/updated") {
           observedGoal = params.goal as ThreadGoal | undefined;
           watchingGoal ||= observedGoal?.status === "active";
         }
         if (method === "thread/goal/cleared") observedGoal = null;
 
-        // 工具步骤边界 → 检查并吸收运行期注入（turn/steer）
-        if (method === "item/completed") {
+        // 工具步骤边界 → 检查并吸收运行期注入（turn/steer）；compact 不可 steer
+        if (!manualCompact && method === "item/completed") {
           const injected = options?.drainInput?.();
           if (injected && threadIdResolved && currentTurnId) {
             try {
@@ -515,12 +545,37 @@ class CodexAdapter implements ToolAdapter {
           clearTimeout(idleTimer);
         }
 
-        const normalized = normalizeCodexNotification(method, params);
+        let normalized = normalizeCodexNotification(method, params);
+        if (manualCompact && normalized) {
+          normalized = {
+            ...normalized,
+            blocks: normalized.blocks.map((block) => {
+              if (block.type === "compact_boundary") {
+                sawManualCompactBoundary = true;
+                return { ...block, trigger: "manual" as const };
+              }
+              if (block.type === "text" && block.text.trim()) sawManualCompactReply = true;
+              return block;
+            }),
+          };
+        }
         completion.observe(normalized);
         if (method === "turn/completed") {
           const turn = params.turn as { id?: string; status?: string } | undefined;
           if (!turn?.id || turn.id === currentTurnId) currentTurnId = null;
-          if (!readOnly && turn?.status === "completed") {
+          if (manualCompact) {
+            if (!sawManualCompactBoundary) {
+              yield { type: "system", blocks: [{ type: "compact_boundary", trigger: "manual", pre_tokens: 0 }] };
+            }
+            if (!sawManualCompactReply) {
+              const summaryMsg: UnifiedStreamMessage = {
+                type: "assistant",
+                blocks: [{ type: "text", text: "已完成手动上下文压缩。" }],
+              };
+              completion.observe(summaryMsg);
+              yield summaryMsg;
+            }
+          } else if (!readOnly && turn?.status === "completed") {
             const state = observedGoal === undefined
               ? await client.request("thread/goal/get", { threadId: threadIdResolved }, 3000)
                 .catch(error => {

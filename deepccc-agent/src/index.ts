@@ -411,7 +411,7 @@ export type ChatEvent =
   | ({ type: "image_input" } & ImageUseNotice)
   | { type: "status"; phase: "compacting" | "generating" }
   | { type: "progress"; phase: "reasoning" }
-  | { type: "compact"; compactedMessages: number }
+  | { type: "compact"; compactedMessages: number; trigger?: "auto" | "manual"; preTokens?: number; postTokens?: number }
   | { type: "tool_use"; id?: string; name: string; input: unknown }
   | { type: "tool_result"; tool_use_id: string; name?: string; content: unknown; is_error?: boolean }
   | ({ type: "model_tool_view"; sequence: number; step_number: number } & ModelToolView)
@@ -1111,7 +1111,44 @@ export class ChatSession {
     this.context.reset();
   }
 
-  private async compactIfNeeded(plan: BuiltinCompactionPlan, signal?: AbortSignal): Promise<number> {
+  /**
+   * 显式手动上下文压缩：将当前已持久化的历史消息折叠为结构化摘要 checkpoint，
+   * 可附带可选关注点指导摘要保留内容。
+   */
+  async *compact(instructions?: string, signal?: AbortSignal): AsyncIterable<ChatEvent> {
+    signal?.throwIfAborted();
+    const plan = this.context.planManualCompaction();
+    if (!plan) {
+      const text = "当前会话暂无可压缩的对话历史。";
+      yield { type: "text", text, accumulated: text };
+      yield { type: "done", text };
+      return;
+    }
+
+    const preTokens = this.context.estimateTokens();
+    yield { type: "status", phase: "compacting" };
+    await this.compactIfNeeded(plan, signal, instructions);
+    const postTokens = this.context.estimateTokens();
+    yield {
+      type: "compact",
+      compactedMessages: plan.oldMessages.length,
+      trigger: "manual",
+      preTokens,
+      postTokens,
+    };
+    const detail = plan.oldMessages.length > 0
+      ? `已压缩 ${plan.oldMessages.length} 条历史消息，约 ${preTokens} → ${postTokens} tokens`
+      : `已规范化历史摘要，约 ${preTokens} → ${postTokens} tokens`;
+    const text = `已完成手动上下文压缩（${detail}）。`;
+    yield { type: "text", text, accumulated: text };
+    yield { type: "done", text };
+  }
+
+  private async compactIfNeeded(
+    plan: BuiltinCompactionPlan,
+    signal?: AbortSignal,
+    instructions?: string,
+  ): Promise<number> {
 
     const timeoutController = new AbortController();
     const timeout = setTimeout(() => timeoutController.abort(), this.compactionTimeoutMs);
@@ -1124,7 +1161,7 @@ export class ChatSession {
       const result = await generateText({
         model: this.subModel,
         system: SUMMARY_SYSTEM_PROMPT,
-        messages: [{ role: "user", content: buildSummaryPrompt(plan) }],
+        messages: [{ role: "user", content: buildSummaryPrompt(plan, instructions) }],
         abortSignal: compactionSignal,
         ...summaryGenerationOptions(this.provider),
         // 摘要单轮生成：显式放宽 maxOutputTokens，避免 AI SDK 对未知模型的
