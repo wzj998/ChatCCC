@@ -816,7 +816,8 @@ describe("Cursor avatar usage battery", () => {
         cursorUsage: {
           accountKind: "team",
           current: { planUsage: { totalPercentUsed: 20 } },
-          team: { spendLimitUsage: { individualUsed: 25000 } },
+          team: { spendLimitUsage: { individualUsed: 14 } },
+          onDemandChargedCents: 25000,
         },
       });
 

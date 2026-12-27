@@ -434,7 +434,7 @@ function formatCursorUsageSummary(usage: CursorUsageSummary | CursorUsageReport)
     `- 周期: ${formatDate(monthly?.billingCycleStart)} - ${formatDate(monthly?.billingCycleEnd)}`,
     `- Included: ${formatMoney(monthlyPlan?.totalSpend)} / ${formatMoney(monthlyPlan?.limit)} (${formatPercent(monthlyPlan?.totalPercentUsed)})`,
     `- API: ${formatPercent(monthlyPlan?.apiPercentUsed)}`,
-    `- On demand used: ${formatMoney(monthlySpend?.individualUsed)} / ${formatMoney(monthlySpend?.individualLimit)}`,
+    `- On demand used: ${formatMoney(report.onDemandChargedCents)} / $${config.cursor.onDemandMonthlyBudget.toFixed(2)}`,
     `- Pool used: ${formatMoney(monthlySpend?.pooledUsed)} / ${formatMoney(monthlySpend?.pooledLimit)}`,
     `- Pool remaining: ${formatMoney(monthlySpend?.pooledRemaining)}`,
     `- Limit type: ${monthlySpend?.limitType ?? "暂无数据"}`,

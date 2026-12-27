@@ -9,6 +9,7 @@ import {
   asCursorUsageReport,
   cursorAvatarMeters,
   cursorOnDemandRemainingPercent,
+  sumOnDemandChargedCents,
   decryptCursorSafeStorageValue,
   parseCursorTeamId,
   readCursorTeamId,
@@ -90,16 +91,29 @@ describe("Cursor avatar meters", () => {
     )).toEqual({ battery: 50, ring: null });
   });
 
-  it("uses weekly included remaining for the team ring and team On demand for the battery", () => {
+  it("sums only on-demand event charges", () => {
+    expect(sumOnDemandChargedCents([
+      { usageType: "included", chargedCents: 7613.62 },
+      { usageType: "on-demand", chargedCents: "30000.5" },
+      { usageType: "on-demand", chargedCents: 20065.95 },
+    ])).toBeCloseTo(50066.45);
+  });
+
+  it("uses weekly included remaining for the team ring and on-demand charges for the battery", () => {
     const report = {
       accountKind: "team" as const,
       current: { planUsage: { totalPercentUsed: 20 } },
-      team: { spendLimitUsage: { individualUsed: 25000 } },
+      team: { spendLimitUsage: { individualUsed: 14 } },
+      onDemandChargedCents: 25000,
     };
     expect(asCursorUsageReport(report)?.accountKind).toBe("team");
     expect(cursorAvatarMeters(report, { mode: "apiPercent", budget: 500 })).toEqual({
       battery: 50,
       ring: 80,
     });
+    expect(cursorAvatarMeters(
+      { ...report, onDemandChargedCents: 50066.45 },
+      { mode: "apiPercent", budget: 500 },
+    ).battery).toBe(0);
   });
 });
