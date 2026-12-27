@@ -1563,7 +1563,9 @@ describe("handleCommand WeChat processing ack", () => {
         planUsage: { totalSpend: 12, limit: 4615, apiPercentUsed: 0, totalPercentUsed: 0.26 },
         spendLimitUsage: { individualUsed: 14, individualLimit: 3000, pooledUsed: "14", pooledLimit: "45050000", limitType: "team" },
       },
+      onDemandChargedCents: 50066.45,
     });
+    config.cursor.onDemandMonthlyBudget = 500;
 
     await handleCommand(platform, "/usage", "cursor-chat", "ou-user", Date.now(), "group");
 
@@ -1582,7 +1584,7 @@ describe("handleCommand WeChat processing ack", () => {
     expect(platform.sendCard).toHaveBeenCalledWith(
       "cursor-chat",
       "Cursor Usage",
-      expect.stringContaining("On demand used: $0.14 / $30.00"),
+      expect.stringContaining("On demand used: $500.66 / $500.00"),
       "blue",
     );
   });

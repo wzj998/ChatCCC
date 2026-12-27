@@ -8,6 +8,8 @@ import { join } from "node:path";
 const require = createRequire(import.meta.url);
 
 const CURSOR_USAGE_URL = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage";
+const CURSOR_FILTERED_USAGE_URL = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetFilteredUsageEvents";
+const CURSOR_DASHBOARD_USER_KEY = "src.vs.platform.reactivestorage.browser.reactiveStorageServiceImpl.persistentStorage.applicationUser";
 const CURSOR_SAFE_STORAGE_PREFIX = "cursor-safe-storage:v1:";
 export const DEFAULT_CURSOR_ON_DEMAND_MONTHLY_BUDGET = 500;
 
@@ -50,6 +52,12 @@ export type CursorUsageReport = {
   accountKind: "team" | "personal";
   current: CursorUsageSummary;
   team: CursorUsageSummary | null;
+  onDemandChargedCents?: number;
+};
+
+export type CursorUsageEventCharge = {
+  usageType?: string;
+  chargedCents?: number | string;
 };
 
 export type CursorAvatarMeters = {
@@ -132,6 +140,17 @@ export function parseCursorTeamId(value: unknown): number | null {
 export function readCursorTeamId(dbPath = getCursorDbPath()): number | null {
   try {
     return parseCursorTeamId(readStorageValue(dbPath, "cursorAuth/cachedTeam"));
+  } catch {
+    return null;
+  }
+}
+
+export function readCursorDashboardUserId(dbPath = getCursorDbPath()): number | null {
+  try {
+    const parsed = parseStorageValue(readStorageValue(dbPath, CURSOR_DASHBOARD_USER_KEY));
+    if (!parsed || typeof parsed !== "object") return null;
+    const userId = Number((parsed as { dashboardUserId?: unknown }).dashboardUserId);
+    return Number.isInteger(userId) && userId > 0 ? userId : null;
   } catch {
     return null;
   }
@@ -225,6 +244,14 @@ function clampPercent(value: number): number {
   return Math.max(0, Math.min(100, Math.round(value)));
 }
 
+export function sumOnDemandChargedCents(events: readonly CursorUsageEventCharge[]): number {
+  return events.reduce((total, event) => {
+    if (event.usageType !== "on-demand") return total;
+    const charged = finiteNumber(event.chargedCents);
+    return charged === null ? total : total + charged;
+  }, 0);
+}
+
 export function cursorOnDemandRemainingPercent(usedCents: number, budgetDollars: number): number {
   const budget = budgetDollars > 0 ? budgetDollars : DEFAULT_CURSOR_ON_DEMAND_MONTHLY_BUDGET;
   return clampPercent(100 - ((usedCents / 100) / budget) * 100);
@@ -248,7 +275,7 @@ export function cursorAvatarMeters(
 
   if (report.accountKind === "team") {
     const weeklyUsed = finiteNumber(report.current.planUsage?.totalPercentUsed);
-    const usedCents = finiteNumber(report.team?.spendLimitUsage?.individualUsed);
+    const usedCents = finiteNumber(report.onDemandChargedCents);
     const ring = weeklyUsed === null ? null : clampPercent(100 - weeklyUsed);
     const battery = usedCents === null ? null : cursorOnDemandRemainingPercent(usedCents, budget);
     if (ring === null && battery === null) throw new Error("missing team cursor usage");
@@ -268,8 +295,8 @@ export function cursorAvatarMeters(
   return { battery: clampPercent(100 - used), ring: null };
 }
 
-async function fetchCurrentPeriodUsage(token: string, body: Record<string, unknown>): Promise<CursorUsageSummary> {
-  const response = await fetch(CURSOR_USAGE_URL, {
+async function fetchCursorDashboard<T>(token: string, url: string, body: Record<string, unknown>): Promise<T> {
+  const response = await fetch(url, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${token}`,
@@ -278,12 +305,35 @@ async function fetchCurrentPeriodUsage(token: string, body: Record<string, unkno
     },
     body: JSON.stringify(body),
   });
-
   if (!response.ok) {
     throw new Error(`Cursor usage API returned ${response.status} ${response.statusText}`);
   }
+  return (await response.json()) as T;
+}
 
-  return (await response.json()) as CursorUsageSummary;
+async function fetchOnDemandChargedCents(
+  token: string,
+  teamId: number,
+  userId: number,
+  startDate: string,
+  endDate: string,
+): Promise<number> {
+  let total = 0;
+  for (let page = 1; page <= 50; page += 1) {
+    const data = await fetchCursorDashboard<{ usageEventsDisplay?: CursorUsageEventCharge[] }>(
+      token,
+      CURSOR_FILTERED_USAGE_URL,
+      { teamId, userId, startDate, endDate, page, pageSize: 100 },
+    );
+    const events = data.usageEventsDisplay ?? [];
+    total += sumOnDemandChargedCents(events);
+    if (events.length < 100) return total;
+  }
+  throw new Error("Cursor on-demand usage event pages exceeded the fetch limit");
+}
+
+async function fetchCurrentPeriodUsage(token: string, body: Record<string, unknown>): Promise<CursorUsageSummary> {
+  return fetchCursorDashboard<CursorUsageSummary>(token, CURSOR_USAGE_URL, body);
 }
 
 export async function getCursorUsageSummary(): Promise<CursorUsageReport> {
@@ -292,5 +342,17 @@ export async function getCursorUsageSummary(): Promise<CursorUsageReport> {
   const current = await fetchCurrentPeriodUsage(token, {});
   if (teamId === null) return { accountKind: "personal", current, team: null };
   const team = await fetchCurrentPeriodUsage(token, { teamId, includePooledUsage: true });
-  return { accountKind: "team", current, team };
+  const userId = readCursorDashboardUserId();
+  if (userId === null) throw new Error("Cursor dashboard user id not found");
+  if (!team.billingCycleStart || !team.billingCycleEnd) {
+    throw new Error("Cursor monthly billing cycle is unavailable");
+  }
+  const onDemandChargedCents = await fetchOnDemandChargedCents(
+    token,
+    teamId,
+    userId,
+    team.billingCycleStart,
+    team.billingCycleEnd,
+  );
+  return { accountKind: "team", current, team, onDemandChargedCents };
 }
